@@ -1,0 +1,74 @@
+# 嗓子 · GSV 翻唱（voice-gsv/hub）
+
+WhaleLife 的翻唱子插件，挂在「嗓子 · GSV」（`voice-gsv`）下面。
+
+- 它自己不带引擎：音色、参考音、语速、引擎端口全部读嗓子的配置，换声与念白走嗓子的 `voice.tone` 服务。
+- **必须先装嗓子，再装本插件**；嗓子没装或版本太低时用不了。
+
+## 装在哪
+
+| 项 | 值 |
+| --- | --- |
+| 仓库 | https://github.com/SSSSmallSlimeSmile/whalelife-community-voice-cover |
+| 完整运行 ID | `voice-gsv/hub` |
+| 直接父插件 | `voice-gsv`（嗓子 · GSV），最低实测 **0.8.11** |
+| 安装位置 | `plugins/voice-gsv/sub/hub/`（商店安装会自动放到这里） |
+| 需要的公开接口 | 嗓子仓库的 [`公开接口约定-翻唱.md`](https://github.com/SSSSmallSlimeSmile/whalelife-plugin-voice-gsv/blob/main/公开接口约定-翻唱.md) |
+
+安装顺序：
+
+1. 在商店安装 / 更新「嗓子 · GSV」到 0.8.11 或更新；
+2. 再安装本插件（子插件 `voice-gsv/hub`）；
+3. 在控制台插件管理里应该看到「嗓子 · GSV」下缩进的「嗓子 · GSV 翻唱」。
+
+手动安装：把本仓库放到 `plugins/voice-gsv/sub/hub/`（保持 `plugin.yaml` 和 `index.ts` 在目录根部）。
+
+## 功能
+
+- **翻唱页**
+  - 选歌：从曲库（翻唱页「曲库」页签录入的本地歌曲文件夹）里搜，找不到时可选上网找歌（B 站 / 音乐台）并下载进曲库
+  - 音色：可选嗓子里的任意音色，**含情绪**（如 `furina@慵懒`、`sandrone@生气`），也可选没设过的 `furina@情绪` 现造
+  - 唱哪一段：手动起点/时长、**只唱高潮**（自动找副歌，`chorus`）或整首
+  - 混音与换声：人声相对伴奏 dB、成品响度归一 LUFS、换声前去混响、干声预处理（去和声→去混响→降噪）、和声保留、低精度换声（fp16）、音色引导强度 CFG、扩散步数、自动微调音高、自动对齐
+  - 干声复用与只重混音：只改混音参数时直接重混（0.x 秒），不重跑分离/换声
+  - 批量队列、最近任务（含失败原因、单条/全部重试）、进度（阶段 + 百分比）、中止、插件重载/崩溃后的中断标记
+  - 自动清理：成品目录与干声缓存的上限可在「曲库」页签设置
+- **曲库页签**：录入本地歌曲文件夹（可探测常见 QQ 音乐 / 网易云音乐 / 本地音乐目录）、搜索曲库、上网找歌设置、自动清理设置
+- **运行设备页签**：GPU 运行 / CPU 运行切换（改写嗓子的启动参数并重启引擎）
+- **试听与合成参数**：选音色试听、试听参考音、调合成参数
+
+### 已移除
+
+- 中文翻唱（按中文歌词逐字念白再对齐旋律）这条路在 0.3.9 起整套删除：念白式合成不像唱歌。
+  现在的中文翻唱只走普通翻唱（换音色），即原唱唱什么就换什么，不重写歌词。
+
+## 本机需要准备的东西
+
+这些都在插件外，配置在本插件的 `data/config.json` 里（或页面里改），**不随仓库分发**：
+
+| 用途 | 依赖 | 说明 |
+| --- | --- | --- |
+| 翻唱核心 | demucs（人声分离）、Seed-VC（换音色）、ffmpeg、Python | 路径见 `cover.python_path`、`cover.seed_vc_root`、`cover.ffmpeg` |
+| 有没有人声歌词 | faster-whisper（默认 `large-v3-turbo`） | `cover.whisper_root`、`cover.asr_python`；首次检测后会缓存 |
+| 和声保留 / 干声预处理 | `audio_separator`（`uv pip install audio-separator onnxruntime`） | 没装时翻唱页对应勾选禁用 |
+| 高潮检测 | librosa（Seed-VC 那个 Python 环境里有） | `scripts/chorus.py` |
+| 上网找歌 | yt-dlp（`cover.ytdlp_python`） | 可选，`cover.auto_download` |
+
+`scripts/` 里四个 Python 脚本由插件用子进程调用，路径都在 `data/config.json` 的 `cover` 中配置；换机器时把路径改到本机即可。
+
+## 数据在哪
+
+- 本插件配置与数据：`plugins/voice-gsv/sub/hub/data/`（`config.json`、`cover/` 下的 `out`、`cache/dub`、`job.json`、`job-history.json` 等）
+- 嗓子的配置：`plugins/voice-gsv/data/config.json`（只读；`gsv.args` 由「运行设备」写回）
+
+## 兼容约定
+
+本子插件依赖嗓子的公开接口（`voice.tone` 服务 `apiVersion 1.0.0`、嗓子 `data/config.json` 的若干字段、引擎 HTTP 端点、浏览器共享键）。
+接口的完整说明、变更规则与冒烟清单位于嗓子仓库的 [`公开接口约定-翻唱.md`](https://github.com/SSSSmallSlimeSmile/whalelife-plugin-voice-gsv/blob/main/公开接口约定-翻唱.md)。
+
+- 1.x 版本内只增不改、不改名；删除或改语义时升主版本，并至少留两个次版本。
+- 嗓子改变或移除这些接口时，会在发布前复测本子插件并相应调整兼容记录。
+
+## 版本
+
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 0.3.10。
