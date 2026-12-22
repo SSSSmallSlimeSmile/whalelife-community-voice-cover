@@ -1,15 +1,16 @@
 /*! 运行设备（CPU / GPU）切换：改写嗓子配置里的 gsv.args，停掉旧引擎，再叫父插件把新参数的引擎拉起来。 */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import { createConnection, isIPv4, isIPv6 } from "node:net";
-import { isAbsolute } from "node:path";
+import { join } from "node:path";
 import {
-  IS_WIN, applyDeviceArgs, clearDeviceState, deviceLabel, gsvEndpoint, normalizeDeviceValue, readDeviceState,
-  readOwn, readParentConfig, saveParentConfig, writeDeviceState, writeOwn,
+  IS_WIN, PARENT_DATA, applyDeviceArgs, clearDeviceState, deviceLabel, gsvEndpoint, normalizeDeviceValue, readDeviceState,
+  readIdentityFile, readOwn, readParentConfig, saveParentConfig, writeDeviceState, writeOwn,
 } from "./config.ts";
 import type { OwnConfig } from "./config.ts";
 
-export type EnsureEngine = () => Promise<{ ok?: boolean; reason?: string } | boolean>;
+export type EngineStart = { ok: boolean; reason?: string; pid?: number; child?: ChildProcess };
+export type EnsureEngine = () => Promise<EngineStart | boolean>;
 
 let lastSwitch: Record<string, any> = {};
 
@@ -157,87 +158,150 @@ export async function listeningPids(host: string, port: number): Promise<number[
       if (!addrCovers(local.host, want)) continue;
       const matches = [...line.matchAll(/,pid=(\d+),fd=/g)];
       if (!matches.length) throw new Error(`ss 看不到端口 ${port} 的 PID，请检查进程查看权限`);
-      for (const m of matches) pids.push(Number(m[1]));
+      for (const m of matches) {
+        const pid = Number(m[1]);
+        if (!positiveInt(pid)) throw new Error(`ss 未提供端口 ${port} 的有效 PID`);
+        pids.push(pid);
+      }
     }
   }
-  return [...new Set(pids.filter((p) => Number.isSafeInteger(p) && p > 0))];
+  return [...new Set(pids)];
 }
 
-async function procInfo(pid: number): Promise<{ exe: string; cmd: string; started: number } | null> {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+type ProcessIdentity = { exe: string; started: number; ticks?: string; bootId?: string };
+type ProcInfo = ProcessIdentity & { cmd: string; bootMs?: number };
+type EngineState = Partial<ProcessIdentity> & { pid?: number };
+type StartRecord = { pid: number; port: number; exe: string; started?: string; at?: string };
+
+function positiveInt(n: unknown): n is number {
+  return typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+}
+
+function validPort(port: unknown): port is number {
+  return positiveInt(port) && port <= 65535;
+}
+
+function validStart(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9]\d{0,18}$/.test(value)
+    && (IS_WIN ? BigInt(value) > 621355968000000000n && BigInt(value) <= 3155378975999999999n
+      : Number.isSafeInteger(Number(value)));
+}
+
+function unixMs(ticks: string): number {
+  return Number((BigInt(ticks) - 621355968000000000n) / 10000n);
+}
+
+/** Windows 与父插件同取 UTC Ticks，不给快速复用的 PID 留秒级容差。Linux 比第 22 字段原值。 */
+export function sameStarted(infoStarted: unknown, recStarted: unknown, ticks?: string): boolean {
+  if (!positiveInt(infoStarted) || !validStart(recStarted)) return false;
+  return IS_WIN ? unixMs(recStarted) === infoStarted && (ticks === undefined || ticks === recStarted)
+    : String(infoStarted) === recStarted;
+}
+
+async function procInfo(pid: number): Promise<ProcInfo | null> {
+  if (!positiveInt(pid)) return null;
   if (IS_WIN) {
-    const script = `[Console]::OutputEncoding = [Text.Encoding]::UTF8; $p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction Stop; if ($p) { [pscustomobject]@{ exe = [string]$p.ExecutablePath; cmd = [string]$p.CommandLine; started = $(if ($p.CreationDate) { [long]([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() } else { 0 }) } | ConvertTo-Json -Compress }`;
+    const script = [
+      "$ErrorActionPreference='Stop'",
+      "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+      "$p = Get-Process -Id " + pid,
+      "$handle = $p.Handle",
+      '$c = Get-CimInstance Win32_Process -Filter "ProcessId=' + pid + '"',
+      "if ($c -and !$p.HasExited) { [pscustomobject]@{ exe = $p.Path; cmd = [string]$c.CommandLine; ticks = $p.StartTime.ToUniversalTime().Ticks.ToString() } | ConvertTo-Json -Compress }",
+    ].join("; ");
     const r = await runCmd("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], 15_000);
     if (r.code !== 0) return null;
-    const line = r.out.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).pop() || "";
     try {
-      const j = JSON.parse(line);
-      if (j && (j.exe || j.cmd)) return { exe: String(j.exe || ""), cmd: String(j.cmd || ""), started: Number.isSafeInteger(j.started) && j.started > 0 ? j.started : 0 };
-    } catch { /* 取不到就按“无法确认归属”处理 */ }
-    return null;
+      const j = JSON.parse(r.out.trim());
+      if (typeof j?.exe !== "string" || typeof j.cmd !== "string" || !validStart(j.ticks)) return null;
+      return { exe: j.exe, cmd: j.cmd, started: unixMs(j.ticks), ticks: j.ticks };
+    } catch {
+      return null;
+    }
   }
   try {
-    let exe = "";
-    try { exe = readlinkSync(`/proc/${pid}/exe`); } catch { /* ignore */ }
-    const cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8");
-    let started = 0;
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const dir = "/proc/" + pid;
+    const start = () => {
+      const stat = readFileSync(dir + "/stat", "utf8");
       const close = stat.lastIndexOf(")");
-      if (close >= 0) {
-        const rest = stat.slice(close + 2).split(" ");
-        const v = Number(rest[19]);
-        if (Number.isSafeInteger(v) && v > 0) started = v; // 第 22 个字段：开机后的时钟滴答数
-      }
-    } catch { /* 取不到启动时间就按 0 处理 */ }
-    if (!exe && !cmd) return null;
-    return { exe, cmd, started };
+      return close < 0 ? "" : stat.slice(close + 2).split(" ")[19];
+    };
+    const raw = start();
+    if (!validStart(raw)) return null;
+    const exe = readlinkSync(dir + "/exe");
+    const cmd = readFileSync(dir + "/cmdline", "utf8");
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const bootMs = Number(/^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"))?.[1]) * 1000;
+    if (!bootId || !positiveInt(bootMs) || start() !== raw) return null;
+    return { exe, cmd, started: Number(raw), bootId, bootMs };
   } catch {
     return null;
   }
 }
 
-/** 判断一个监听进程是不是本实例的引擎：路径对得上嗓子的 gsv.exe，或 gsv_server 的命令行指向这个地址和端口，或设备状态里记的身份（PID + 启动时间）对得上。 */
+function enginePath(value: unknown): string {
+  if (typeof value !== "string" || value.includes("\0")) return "";
+  const path = IS_WIN ? value.replace(/\\/g, "/").toLowerCase() : value;
+  if (IS_WIN ? !/^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/)/.test(path) : !path.startsWith("/")) return "";
+  return path;
+}
+
+/** 路径、程序名和显式参数只用于排除冲突。归属还须匹配本实例设备状态或嗓子登记的进程身份。 */
 export function isOwnEngineProcess(
-  info: { exe?: string; cmd?: string; started?: number } | null,
+  info: Partial<ProcInfo> | null,
   parentCfg: any,
   port: number,
-  statePid: number | { pid?: number; started?: number; exe?: string } = 0,
+  state: number | EngineState = 0,
   pid = 0,
 ): boolean {
-  if (!info) return false;
-  const norm = (s: string) => IS_WIN ? s.replace(/\\/g, "/").toLowerCase() : s;
-  const cfgExe = norm(String(parentCfg?.gsv?.exe || "").trim());
-  const exe = norm(info.exe || "");
-  const base = exe.split("/").pop() || "";
-  const cfgBase = cfgExe.split("/").pop() || "";
-  const cmd = String(info.cmd || "");
+  if (!info || !positiveInt(pid) || !positiveInt(info.started) || !validPort(port)) return false;
+  const exe = enginePath(info.exe);
+  if (!exe || enginePath(parentCfg?.gsv?.exe) !== exe || !/\/gsv_server(?:\.exe)?$/.test(exe)) return false;
+  if (IS_WIN ? !sameStarted(info.started, info.ticks) : !info.bootId) return false;
+  const cmd = info.cmd ?? "";
+  if (typeof cmd !== "string") return false;
   // /proc 保留参数边界；Windows 允许整个参数或等号后的值带引号。
   const args = cmd.includes("\0") ? cmd.split("\0")
-    : (cmd.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || []).map(a => a.replace(/["']/g, ""));
-  let portMatches = false;
+    : (cmd.match(/(?:[^\s"]+|"[^"]*")+/g) || []).map(a => a.replace(/["']/g, ""));
   for (let i = 0; i < args.length; i++) {
-    const option = /^(--host|--port|-p)(?:=(.*))?$/i.exec(args[i]);
+    const option = /^(--host|--port|-p)(?:=(.*))?$/is.exec(args[i]);
     if (!option) continue;
     const value = option[2] ?? args[++i];
     if (!value) return false;
     if (option[1].toLowerCase() === "--host") {
       if (!addrCovers(value, parentCfg?.gsv?.host || "127.0.0.1")) return false;
-    } else {
-      if (!/^\d+$/.test(value) || Number(value) !== port) return false;
-      portMatches = true;
-    }
+    } else if (!/^\d+$/.test(value) || Number(value) !== port) return false;
   }
-  // 已知完整路径不同时，同名程序的 --port 不能推翻路径冲突。
-  if (isAbsolute(cfgExe) && isAbsolute(exe) && cfgExe !== exe) return false;
-  if (cfgExe && exe && exe === cfgExe) return true;
-  const looksGsv = base === "gsv_server" || base === "gsv_server.exe" || (!!cfgBase && base === cfgBase);
-  if (!looksGsv) return false;
-  if (portMatches) return true;
-  // 设备状态里的 PID 只有启动时间也对得上才认：PID 会被系统复用，单看号码不可靠
-  const st = statePid && typeof statePid === "object" ? statePid : null;
-  return !!st && pid > 0 && pid === st.pid && Number.isSafeInteger(st.started) && (st.started ?? 0) > 0
-    && st.started === info.started && (!st.exe || (typeof st.exe === "string" && norm(st.exe) === exe));
+
+  const rec = readParentStartRecords();
+  if (!rec.ok) return false;
+  // 旧版可能仅凭路径写入过别人的 PID。实查进程带精确 Ticks 或 bootId，旧状态不能单独授权。
+  if (state && typeof state === "object" && pid === state.pid && enginePath(state.exe) === exe
+    && state.started === info.started && state.ticks === info.ticks && state.bootId === info.bootId) return true;
+
+  return rec.list.some(one => one.pid === pid && one.port === port && enginePath(one.exe) === exe
+    && sameStarted(info.started, one.started, info.ticks)
+    // Linux 滴答在重启后归零，父插件没有 bootId，用登记日期排除上次开机的记录。
+    && (IS_WIN || (positiveInt(info.bootMs) && !!one.at && Date.parse(one.at) >= info.bootMs + 1000
+      && Date.parse(one.at) <= Date.now())));
+}
+
+/** 只读嗓子的启动和手动登记记录。任一项损坏都拒绝整份文件，旧版缺 started 的项不授予归属。 */
+export function readParentStartRecords(): { ok: boolean; list: StartRecord[] } {
+  try {
+    const raw = readIdentityFile(join(PARENT_DATA, "started.json"));
+    if (raw === undefined) return { ok: true, list: [] };
+    if (!Array.isArray(raw) || raw.length > 20 || new Set(raw.map(one => one?.pid)).size !== raw.length
+      || raw.some(one => !positiveInt(one?.pid) || !validPort(one.port)
+        || typeof one.exe !== "string" || !one.exe.trim() || one.exe.includes("\0")
+        || (one.started !== undefined && !validStart(one.started))
+        || (one.at !== undefined && (typeof one.at !== "string" || new Date(one.at).toISOString() !== one.at)))) {
+      return { ok: false, list: [] };
+    }
+    return { ok: true, list: raw };
+  } catch {
+    return { ok: false, list: [] };
+  }
 }
 
 async function pidAlive(pid: number): Promise<boolean> {
@@ -250,11 +314,22 @@ async function pidAlive(pid: number): Promise<boolean> {
   return new RegExp(`^"[^"]*","${pid}",`, "m").test(r.out);
 }
 
-async function killPidTree(pid: number, recheck: () => Promise<void>): Promise<void> {
+async function killPidTree(pid: number, info: ProcInfo, recheck: () => Promise<void>): Promise<void> {
   if (IS_WIN) {
     await recheck();
-    const r = await runCmd("taskkill", ["/PID", String(pid), "/T", "/F"], 20_000);
-    if (r.code !== 0 && await pidAlive(pid)) throw new Error(`taskkill 未能停止 PID ${pid}，请检查权限`);
+    if (!validStart(info.ticks)) throw new Error("缺少进程启动时间，取消停止");
+    // 保留 /T 的进程树语义。启动 PowerShell 期间 PID 也可能更换，持有句柄再比一次精确时间。
+    const script = [
+      "$ErrorActionPreference='Stop'",
+      "$p = Get-Process -Id " + pid,
+      "$handle = $p.Handle",
+      "if ($p.HasExited -or $p.StartTime.ToUniversalTime().Ticks.ToString() -cne '" + info.ticks + "') { exit 1 }",
+      "taskkill.exe /PID " + pid + " /T /F",
+      "[GC]::KeepAlive($p)",
+      "exit $LASTEXITCODE",
+    ].join("; ");
+    const r = await runCmd("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], 20_000);
+    if (r.code !== 0) throw new Error(`PID ${pid} 身份校验或停止失败，请检查进程和权限`);
     return;
   }
   // Linux：先收子进程，再杀自己
@@ -266,21 +341,34 @@ async function killPidTree(pid: number, recheck: () => Promise<void>): Promise<v
     if (!m) continue;
     const p = Number(m[1]);
     const pp = Number(m[2]);
+    if (!positiveInt(p) || !positiveInt(pp) || p === pp) continue;
     const arr = kids.get(pp) || [];
     arr.push(p);
     kids.set(pp, arr);
   }
   await recheck();
-  // ps 和复核之间子进程可能退出或换主，再核对父子关系，避免逐个启动外部 kill。
-  const stop = (p: number) => {
+  // 遍历子树期间 PID 也可能被复用。递归前查父子关系，发信号前再核对启动滴答。
+  const statOf = (p: number) => {
+    const stat = readFileSync(`/proc/${p}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  };
+  const stop = (p: number, started: string, parent?: number) => {
     for (const c of kids.get(p) || []) {
-      let stat: string;
-      try { stat = readFileSync(`/proc/${c}/stat`, "utf8"); } catch { continue; }
-      if (Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]) === p) stop(c);
+      let child: string[];
+      try { child = statOf(c); } catch { continue; }
+      if (Number(child[1]) === p && validStart(child[19])) stop(c, child[19], p);
+    }
+    let now: string[];
+    try { now = statOf(p); } catch (error: any) {
+      if (error?.code === "ENOENT") return;
+      throw error;
+    }
+    if (now[19] !== started || (parent !== undefined && Number(now[1]) !== parent)) {
+      throw new Error(`PID ${p} 身份或父进程已变化，取消停止`);
     }
     try { process.kill(p, "SIGKILL"); } catch (error: any) { if (error?.code !== "ESRCH") throw error; }
   };
-  stop(pid);
+  stop(pid, String(info.started));
 }
 
 /** 只停能够确认属于本实例的引擎：端口上查到的 PID 必须先确认归属；确认不了就保留进程并提示。 */
@@ -297,18 +385,17 @@ async function killEngine(host: string, port: number, parentCfg: any): Promise<{
   }
   if (pids.length > 1) return { ok: false, message: `${host}:${port} 有多个监听进程（PID ${pids.join("、")}），无法确定归属，没动它们` };
   const pid = pids[0];
-  const state = readDeviceState();
   const info = await procInfo(pid);
-  if (!info) return { ok: false, message: `读不到 PID ${pid} 的进程信息，可能已退出或权限不足，未停止` };
-  if (!isOwnEngineProcess(info, parentCfg, port, state, pid)) {
-    return { ok: false, message: `无法确认 PID ${pid} 属于本实例，请核对引擎路径、地址和端口；仅凭旧记录中的 PID 不能停止进程` };
+  if (!info) return { ok: false, message: `读不到 PID ${pid} 的进程信息或启动时间，可能已退出或权限不足，未停止` };
+  if (!isOwnEngineProcess(info, parentCfg, port, readDeviceState(), pid)) {
+    return { ok: false, message: `无法确认 PID ${pid} 属于本实例（路径、地址和端口相同也不够，需本实例的启动记录），没动它；确认是的话请先在嗓子页停掉引擎再切` };
   }
-  if (!info.started) return { ok: false, message: `读不到 PID ${pid} 的启动时间，无法排除 PID 复用，未停止` };
-  await killPidTree(pid, async () => {
+  await killPidTree(pid, info, async () => {
     const current = await listeningPids(bindHost, port);
     if (current.length !== 1 || current[0] !== pid) throw new Error(`端口 ${port} 的监听进程已变化，取消停止`);
     const fresh = await procInfo(pid);
-    if (!fresh || fresh.started !== info.started || fresh.exe !== info.exe || !isOwnEngineProcess(fresh, parentCfg, port, state, pid)) {
+    if (!fresh || fresh.started !== info.started || fresh.ticks !== info.ticks || fresh.exe !== info.exe
+      || !isOwnEngineProcess(fresh, parentCfg, port, readDeviceState(), pid)) {
       throw new Error(`PID ${pid} 已退出、身份变化或无法复核，取消停止`);
     }
   });
@@ -331,6 +418,7 @@ async function changeRefer(base: string, parentCfg: any): Promise<{ ok: boolean;
   try {
     const r = await fetch(`${base}/change_refer`, {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         refer_wav_path: ref,
@@ -347,7 +435,7 @@ async function changeRefer(base: string, parentCfg: any): Promise<{ ok: boolean;
 }
 
 /** 兜底拉起：直接按嗓子配置里的 gsv.exe + gsv.args 起进程（父插件入口不可用或没开闲置拉起时用）。 */
-export function spawnEngineDirect(parentCfg: any): { ok: boolean; reason?: string; pid?: number } {
+export function spawnEngineDirect(parentCfg: any): EngineStart {
   const g = parentCfg?.gsv || {};
   const exe = String(g.exe || "");
   const args = Array.isArray(g.args) ? g.args.map((x: any) => String(x)) : [];
@@ -364,7 +452,7 @@ export function spawnEngineDirect(parentCfg: any): { ok: boolean; reason?: strin
     child.once("error", () => {});
     if (!child.pid) return { ok: false, reason: "引擎进程创建失败，请检查 gsv.exe、工作目录和权限" };
     child.unref();
-    return { ok: true, pid: child.pid };
+    return { ok: true, pid: child.pid, child };
   } catch (error: any) {
     return { ok: false, reason: String(error?.message ?? error) };
   }
@@ -413,6 +501,23 @@ export function deviceInfo(own: OwnConfig, parentCfg: any, online: boolean): any
   };
 }
 
+type DirectStart = { child: ChildProcess; state: EngineState };
+
+/** 查进程可能比查端口慢。返回成功或发送参考音前，确认监听者仍然唯一且未换主。 */
+async function confirmedListener(parentCfg: any, port: number, evidence: () => EngineState | number) {
+  const host = parentCfg.gsv.host || "127.0.0.1";
+  const pids = await listeningPids(host, port);
+  if (pids.length !== 1) throw new Error(`端口 ${port} 没有唯一可识别的监听进程`);
+  const pid = pids[0];
+  const info = await procInfo(pid);
+  const current = await listeningPids(host, port);
+  if (current.length !== 1 || current[0] !== pid) throw new Error(`端口 ${port} 的监听进程已变化`);
+  if (!info || !isOwnEngineProcess(info, parentCfg, port, evidence(), pid)) {
+    throw new Error(`无法确认监听进程 PID ${pid} 属于本实例（请检查启动记录或先在嗓子页停掉引擎再切）`);
+  }
+  return { pid, info };
+}
+
 /** 切换运行设备：先写配置，再视情况停旧引擎、拉起新引擎并等 /health ready。 */
 export async function switchDevice(targetRaw: any, ctx: any, hooks: { ensureEngine?: EnsureEngine; log?: (msg: string) => void } = {}): Promise<any> {
   const log = (m: string) => hooks.log?.(m);
@@ -455,6 +560,13 @@ export async function switchDevice(targetRaw: any, ctx: any, hooks: { ensureEngi
   // 上次停止失败时配置已经保存，不能再把这个选择当成运行设备。
   const runningDev = online && !lastSwitch.failed ? (normalizeDeviceValue(state?.device) || oldDev) : "";
   if (online && runningDev === target && !changed) {
+    try {
+      await confirmedListener(parentCfg, ep.port, readDeviceState);
+    } catch (error: any) {
+      const message = String(error?.message ?? error);
+      lastSwitch = { device: target, at: Date.now(), restarted: false, failed: true, message };
+      return { ok: false, error: message };
+    }
     const message = `引擎已经在 ${label} 上运行，无需重启`;
     lastSwitch = { device: target, at: Date.now(), restarted: false, message };
     return { ok: true, switched: false, device: target, label, message, ms: 0, state: { parent: parentCfg } };
@@ -471,18 +583,23 @@ export async function switchDevice(targetRaw: any, ctx: any, hooks: { ensureEngi
   // 4) 叫父插件用新参数拉起引擎（父插件没提供入口时自己 spawn）
   let ensuredOk = false;
   let ensuredReason = "";
-  if (hooks.ensureEngine) {
-    try {
-      const r = await hooks.ensureEngine();
-      ensuredOk = typeof r === "boolean" ? r : r?.ok !== false;
-      ensuredReason = typeof r === "object" && r?.reason ? String(r.reason) : "";
-    } catch (error: any) {
-      ensuredReason = String(error?.message ?? error);
+  let direct: DirectStart | undefined;
+  try {
+    const r = hooks.ensureEngine ? await hooks.ensureEngine() : spawnEngineDirect(parentCfg);
+    ensuredOk = typeof r === "boolean" ? r : r.ok;
+    if (typeof r === "object") {
+      ensuredReason = r.reason || "";
+      // 在等待 ready 前取一次身份。子进程退出后，即使监听者拿到相同 PID 也不能继承这份证据。
+      const child = r.child;
+      if (r.ok && child?.pid) {
+        const info = await procInfo(child.pid);
+        if (info && child.exitCode === null && child.signalCode === null) {
+          direct = { child, state: { pid: child.pid, ...info } };
+        }
+      }
     }
-  } else {
-    const sp = spawnEngineDirect(parentCfg);
-    ensuredOk = sp.ok;
-    ensuredReason = sp.reason || "";
+  } catch (error: any) {
+    ensuredReason = String(error?.message ?? error);
   }
   log(`设备切换 → ${label}：拉起请求 ${ensuredOk ? "已受理" : "未受理"}${ensuredReason ? "（" + ensuredReason + "）" : ""}`);
 
@@ -507,13 +624,9 @@ export async function switchDevice(targetRaw: any, ctx: any, hooks: { ensureEngi
   // 6) ready 也可能来自抢占端口的其他实例。确认归属后才能发参考音、记状态。
   let saved: boolean;
   try {
-    const pids = await listeningPids(gsv.host || ep.host, ep.port);
-    if (pids.length !== 1) throw new Error(`端口 ${ep.port} 没有唯一可识别的监听进程`);
-    const info = await procInfo(pids[0]);
-    if (!info || !isOwnEngineProcess(info, parentCfg, ep.port)) {
-      throw new Error(`无法确认监听进程 PID ${pids[0]} 属于本实例`);
-    }
-    saved = writeDeviceState(target, pids[0], info);
+    const { pid, info } = await confirmedListener(parentCfg, ep.port, () =>
+      direct && direct.child.exitCode === null && direct.child.signalCode === null ? direct.state : 0);
+    saved = writeDeviceState(target, pid, info);
   } catch (error: any) {
     const message = `已保存为 ${label}，但无法确认切换成功（${error?.message ?? error}），未同步参考音`;
     lastSwitch = { device: target, at: Date.now(), restarted: false, failed: true, message };

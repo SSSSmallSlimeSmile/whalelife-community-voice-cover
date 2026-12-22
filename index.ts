@@ -25,10 +25,11 @@ import {
 import type { OwnConfig } from "./config.ts";
 import { CoverService, resolveCover } from "./cover.ts";
 import { deviceInfo, engineSnapshot, getLastSwitch, isReady, spawnEngineDirect, switchDevice } from "./device.ts";
+import type { EngineStart } from "./device.ts";
 import { renderSettingsHtml } from "./ui.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.14";
+const VERSION = "0.3.15";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {
@@ -133,7 +134,7 @@ export function apply(ctx: Context): void {
   };
 
   /** 确保嗓子引擎在跑：先让父插件按需拉起；父插件没拉（例如闲置停用关了）就直接按配置 spawn。 */
-  const ensureEngine = async (): Promise<{ ok: boolean; reason?: string }> => {
+  const ensureEngine = async (): Promise<EngineStart> => {
     const tone = toneService();
     if (tone && typeof tone.ensureEngine === "function") {
       try {
@@ -143,7 +144,7 @@ export function apply(ctx: Context): void {
         const snap = await engineSnapshot(parent);
         if (snap.online) return { ok: true };
         const sp = spawnEngineDirect(parent);
-        return sp.ok ? { ok: true } : { ok: false, reason: sp.reason || r?.reason || "嗓子引擎没拉起来" };
+        return sp.ok ? sp : { ok: false, reason: sp.reason || r?.reason || "嗓子引擎没拉起来" };
       } catch (error: any) {
         // 父插件入口抛错时也走兜底
         try {
@@ -151,7 +152,7 @@ export function apply(ctx: Context): void {
           const snap = await engineSnapshot(parent);
           if (snap.online) return { ok: true };
           const sp = spawnEngineDirect(parent);
-          return sp.ok ? { ok: true } : { ok: false, reason: sp.reason || msgOf(error) };
+          return sp.ok ? sp : { ok: false, reason: sp.reason || msgOf(error) };
         } catch (error2: any) {
           return { ok: false, reason: msgOf(error2) };
         }
@@ -162,7 +163,7 @@ export function apply(ctx: Context): void {
       const snap = await engineSnapshot(parent);
       if (snap.online) return { ok: true };
       const sp = spawnEngineDirect(parent);
-      return sp.ok ? { ok: true } : { ok: false, reason: sp.reason || "嗓子引擎没拉起来" };
+      return sp.ok ? sp : { ok: false, reason: sp.reason || "嗓子引擎没拉起来" };
     } catch (error: any) {
       return { ok: false, reason: msgOf(error) };
     }

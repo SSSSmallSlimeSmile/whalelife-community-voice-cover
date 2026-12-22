@@ -3,7 +3,10 @@
  * 子插件装在 plugins/voice-gsv/sub/hub/，自己的配置走 ctx.config → plugins/voice-gsv/sub/hub/data/config.json；
  * 嗓子的配置在 plugins/voice-gsv/data/config.json，直接读写文件（父插件每次 reload 都会重新读盘）。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
+  readSync, renameSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { isIPv6 } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -283,16 +286,45 @@ export function saveParentConfig(data: any): { backup: string; file: string } {
   return { backup, file: PARENT_CONFIG_FILE };
 }
 
+/** 归属文件仅允许普通小文件。仅路径本来就不存在时返回 undefined，其余异常由调用者处理。 */
+export function readIdentityFile(file: string): unknown {
+  const dir = lstatSync(dirname(file), { throwIfNoEntry: false });
+  if (!dir) return undefined;
+  if (!dir.isDirectory()) throw new Error("归属记录目录无效");
+  const before = lstatSync(file, { throwIfNoEntry: false, bigint: true });
+  if (!before) return undefined;
+  if (!before.isFile() || before.nlink !== 1n || before.size > 262144n) throw new Error("归属记录文件无效");
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino || stat.size !== before.size) {
+      throw new Error("归属记录已变化");
+    }
+    // 即使读取中途文件增长，也最多多读一个字节。
+    const buf = Buffer.alloc(Number(stat.size) + 1);
+    let used = 0;
+    while (used < buf.length) {
+      const n = readSync(fd, buf, used, buf.length - used, null);
+      if (!n) break;
+      used += n;
+    }
+    if (used !== buf.length - 1) throw new Error("归属记录长度已变化");
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buf.subarray(0, used)));
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function readDeviceState(): any {
   try {
-    const data = JSON.parse(readFileSync(DEVICE_STATE_FILE, "utf8"));
-    return data && typeof data === "object" ? data : {};
+    const data = readIdentityFile(DEVICE_STATE_FILE);
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
   } catch {
     return {};
   }
 }
 
-export function writeDeviceState(device: string, pid = 0, extra: { started?: number; exe?: string } = {}): boolean {
+export function writeDeviceState(device: string, pid = 0, extra: { started?: number; exe?: string; ticks?: string; bootId?: string } = {}): boolean {
   try {
     ensureOwnData();
     const label = normalizeDeviceValue(device).startsWith("gpu") ? "GPU" : "CPU";
@@ -304,6 +336,8 @@ export function writeDeviceState(device: string, pid = 0, extra: { started?: num
       arg,
       pid: Number(pid) || 0,
       started: Number.isSafeInteger(extra.started) && (extra.started ?? 0) > 0 ? extra.started : 0,
+      ticks: extra.ticks,
+      bootId: extra.bootId,
       exe: String(extra.exe || ""),
       at: Date.now(),
     });
