@@ -1,5 +1,6 @@
 /*! 运行设备（CPU / GPU）切换：改写嗓子配置里的 gsv.args，停掉旧引擎，再叫父插件把新参数的引擎拉起来。 */
 import { spawn } from "node:child_process";
+import { readFileSync, readlinkSync } from "node:fs";
 import { createConnection } from "node:net";
 import {
   IS_WIN, applyDeviceArgs, clearDeviceState, deviceLabel, gsvEndpoint, normalizeDeviceValue, readDeviceState,
@@ -109,37 +110,122 @@ async function listeningPids(port: number): Promise<number[]> {
   return [...new Set(pids.filter((p) => Number.isSafeInteger(p) && p > 0))];
 }
 
-async function gsvProcessRunning(): Promise<boolean> {
-  if (!IS_WIN) {
-    const r = await runCmd("pgrep", ["-f", "gsv_server"], 10_000);
-    return r.code === 0 && r.out.trim().length > 0;
+async function procInfo(pid: number): Promise<{ exe: string; cmd: string } | null> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (IS_WIN) {
+    const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"; if ($p) { [pscustomobject]@{ exe = [string]$p.ExecutablePath; cmd = [string]$p.CommandLine } | ConvertTo-Json -Compress }`;
+    const r = await runCmd("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], 15_000);
+    const line = r.out.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).pop() || "";
+    try {
+      const j = JSON.parse(line);
+      if (j && typeof j === "object") return { exe: String(j.exe || ""), cmd: String(j.cmd || "") };
+    } catch { /* 取不到就按“无法确认归属”处理 */ }
+    return null;
   }
-  const r = await runCmd("tasklist", ["/FI", "IMAGENAME eq gsv_server.exe", "/NH", "/FO", "CSV"], 10_000);
-  return /gsv_server\.exe/i.test(r.out);
+  try {
+    let exe = "";
+    try { exe = readlinkSync(`/proc/${pid}/exe`); } catch { /* ignore */ }
+    const cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").trim();
+    if (!exe && !cmd) return null;
+    return { exe, cmd };
+  } catch {
+    return null;
+  }
 }
 
-async function killEngine(host: string, port: number): Promise<{ ok: boolean; message: string }> {
+/** 判断一个监听进程是不是本实例的引擎：路径对得上嗓子的 gsv.exe，或 gsv_server 的命令行指向这个端口，或设备状态里记的就是这个 PID。 */
+export function isOwnEngineProcess(info: { exe?: string; cmd?: string } | null, parentCfg: any, port: number, statePid = 0, pid = 0): boolean {
+  if (!info) return false;
+  const norm = (s: string) => String(s || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const cfgExe = norm(String(parentCfg?.gsv?.exe || "").trim());
+  const exe = norm(info.exe || "");
+  const base = exe.split("/").pop() || "";
+  const cfgBase = cfgExe.split("/").pop() || "";
+  if (cfgExe && exe && exe === cfgExe) return true;
+  const looksGsv = base === "gsv_server" || base === "gsv_server.exe" || (!!cfgBase && base === cfgBase);
+  if (!looksGsv) return false;
+  const cmd = String(info.cmd || "").toLowerCase();
+  if (new RegExp(`--port\\s*[= ]\\s*${port}(?!\\d)`).test(cmd)) return true;
+  if (new RegExp(`(?:^|\\s)-p\\s+${port}(?!\\d)`).test(cmd)) return true;
+  if (new RegExp(`:${port}(?!\\d)`).test(cmd)) return true;
+  if (statePid && pid && pid === statePid) return true;
+  return false;
+}
+
+async function pidAlive(pid: number): Promise<boolean> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (!IS_WIN) {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  }
+  const r = await runCmd("tasklist", ["/FI", `PID eq ${pid}`, "/NH", "/FO", "CSV"], 10_000);
+  return new RegExp(`"${pid}"`).test(r.out);
+}
+
+async function killPidTree(pid: number): Promise<void> {
+  if (IS_WIN) {
+    await runCmd("taskkill", ["/PID", String(pid), "/T", "/F"], 20_000);
+    return;
+  }
+  // Linux：先收子进程，再杀自己
+  const r = await runCmd("ps", ["-eo", "pid=,ppid="], 10_000);
+  const kids = new Map<number, number[]>();
+  for (const line of r.out.split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (!m) continue;
+    const p = Number(m[1]);
+    const pp = Number(m[2]);
+    const arr = kids.get(pp) || [];
+    arr.push(p);
+    kids.set(pp, arr);
+  }
+  const order: number[] = [];
+  const walk = (p: number) => {
+    for (const c of kids.get(p) || []) walk(c);
+    order.push(p);
+  };
+  walk(pid);
+  for (const p of order) await runCmd("kill", ["-9", String(p)], 10_000);
+}
+
+/** 只停能够确认属于本实例的引擎：端口上查到的 PID 必须先确认归属；确认不了就保留进程并提示。 */
+async function killEngine(host: string, port: number, parentCfg: any): Promise<{ ok: boolean; message: string }> {
   const up = await tcpOpen(host, port, 600);
-  const running = up || await gsvProcessRunning();
-  if (!running) {
-    clearDeviceState();
-    return { ok: true, message: "引擎本来就没在跑" };
-  }
   const pids = await listeningPids(port);
-  for (const pid of pids) {
-    if (IS_WIN) await runCmd("taskkill", ["/PID", String(pid), "/T", "/F"], 20_000);
-    else await runCmd("kill", ["-9", String(pid)], 10_000);
+  if (!up && !pids.length) {
+    clearDeviceState();
+    return { ok: true, message: "本端口没有引擎在跑" };
   }
-  if (!pids.length && IS_WIN) await runCmd("taskkill", ["/IM", "gsv_server.exe", "/F", "/T"], 20_000);
+  if (!pids.length) {
+    return { ok: false, message: `端口 ${port} 有监听，但查不到是哪个进程，没法确认归属，没动它` };
+  }
+  const state = readDeviceState();
+  const statePid = Number(state?.pid) || 0;
+  const owned: number[] = [];
+  const foreign: number[] = [];
+  for (const pid of pids) {
+    const info = await procInfo(pid);
+    if (isOwnEngineProcess(info, parentCfg, port, statePid, pid)) owned.push(pid);
+    else foreign.push(pid);
+  }
+  if (!owned.length) {
+    return { ok: false, message: `端口 ${port} 被别的程序占用（PID ${foreign.join("、")}），不是本实例的引擎，没动它；请先关掉占用端口的程序或改嗓子端口` };
+  }
+  for (const pid of owned) await killPidTree(pid);
   const deadline = Date.now() + 20_000;
   while (Date.now() < deadline) {
-    if (!(await tcpOpen(host, port, 400)) && !(await gsvProcessRunning())) {
+    const stillUp = await tcpOpen(host, port, 400);
+    let alive = false;
+    for (const pid of owned) {
+      if (await pidAlive(pid)) { alive = true; break; }
+    }
+    if (!stillUp && !alive) {
       clearDeviceState();
-      return { ok: true, message: "旧引擎已停止" };
+      const extra = foreign.length ? `（端口上还有别的程序 PID ${foreign.join("、")}，没动）` : "";
+      return { ok: true, message: `旧引擎已停止${extra}` };
     }
     await new Promise((r) => setTimeout(r, 400));
   }
-  return { ok: false, message: "旧引擎 20 秒内没停下来" };
+  return { ok: false, message: `旧引擎 20 秒内没停下来（PID ${owned.join("、")}）` };
 }
 
 async function changeRefer(base: string, parentCfg: any): Promise<{ ok: boolean; message: string }> {
@@ -274,7 +360,7 @@ export async function switchDevice(targetRaw: any, ctx: any, hooks: { ensureEngi
   }
 
   // 3) 停旧引擎
-  const killed = await killEngine(ep.host, ep.port);
+  const killed = await killEngine(ep.host, ep.port, parentCfg);
   if (!killed.ok) {
     const message = `已保存为 ${label}，但旧引擎没停下来（${killed.message}）`;
     lastSwitch = { device: target, at: Date.now(), restarted: false, message };

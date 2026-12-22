@@ -28,7 +28,7 @@ import { deviceInfo, engineSnapshot, getLastSwitch, isReady, spawnEngineDirect, 
 import { renderSettingsHtml } from "./ui.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.11";
+const VERSION = "0.3.13";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {
