@@ -4,6 +4,7 @@
  * 嗓子的配置在 plugins/voice-gsv/data/config.json，直接读写文件（父插件每次 reload 都会重新读盘）。
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { isIPv6 } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -291,7 +292,7 @@ export function readDeviceState(): any {
   }
 }
 
-export function writeDeviceState(device: string, pid = 0): void {
+export function writeDeviceState(device: string, pid = 0, extra: { started?: number; exe?: string } = {}): boolean {
   try {
     ensureOwnData();
     const label = normalizeDeviceValue(device).startsWith("gpu") ? "GPU" : "CPU";
@@ -302,10 +303,13 @@ export function writeDeviceState(device: string, pid = 0): void {
       label,
       arg,
       pid: Number(pid) || 0,
+      started: Number.isSafeInteger(extra.started) && (extra.started ?? 0) > 0 ? extra.started : 0,
+      exe: String(extra.exe || ""),
       at: Date.now(),
     });
+    return true;
   } catch {
-    /* 状态写不进去只影响面板显示 */
+    return false;
   }
 }
 
@@ -346,11 +350,17 @@ export function deviceLabel(value: any): string {
 export function gsvEndpoint(parentCfg: any): { base: string; host: string; port: number } {
   const g = parentCfg?.gsv && typeof parentCfg.gsv === "object" ? parentCfg.gsv : {};
   const port = Number(g.port) || 9880;
-  const host = String(g.host || "127.0.0.1");
-  let base = `http://${host}:${port}`;
+  // 通配绑定用同族回环连接，IPv6 只在 URL 里加方括号。
+  let host = String(g.host || "127.0.0.1").trim().replace(/^\[(.*)\]$/, "$1");
+  if (host === "0.0.0.0" || host === "*") host = "127.0.0.1";
+  if (isIPv6(host) && !host.includes("%")) {
+    host = new URL("http://[" + host + "]").hostname.slice(1, -1);
+    if (host === "::") host = "::1";
+  }
+  let base = `http://${isIPv6(host) ? "[" + host + "]" : host}:${port}`;
   const top = String(parentCfg?.url || "").trim();
-  if (top && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(top)) base = top.replace(/\/+$/, "");
-  return { base, host: host === "0.0.0.0" ? "127.0.0.1" : host, port };
+  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(top)) base = top;
+  return { base, host, port };
 }
 
 export function allowDirs(parentCfg: any): string[] {

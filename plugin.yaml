@@ -1,6 +1,6 @@
 id: hub
 name: 嗓子 · GSV 翻唱
-version: 0.3.13
+version: 0.3.14
 description: 嗓子（voice-gsv）的子插件：音色试听与合成参数、GPU/CPU 运行设备切换、翻唱（换音色，音色可选嗓子里的音色含情绪；片段试听、只唱高潮、曲库检索与上网找歌、干声复用重混）
 apiVersion: "1.0.0"
 depends: [web, tools]
