@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="/ui/styles.css">
 <script>(function(){try{var t=localStorage.getItem("voicehub.theme");if(t!=="fresh"&&t!=="soft")t="soft";document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
 <style>
+main.hub-page{max-width:none;margin:0;padding:0}
 /* 跟「嗓子」页同款：宿主的 .panel / .panel-header / .panel-body + 同一套变量；配色由 data-theme 切换 */
 :root{--ink:#272b39;--muted:#818696;--line:#e9ebf1;--paper:#ffffff;--soft:#f7f8fc;--accent:#6158d9;--accent-hover:#5047c4;--accent-ink:#ffffff;--accent-soft:#f0edfc;--chip:#efedfb;--ok:#2d9d78;--warn:#a4661a;--err:#b3372f;--bg:#f7f8fc;--surface:#ffffff;--text:#272b39;font:14px/1.6 Inter,"Segoe UI","Microsoft YaHei",system-ui,sans-serif}
 html[data-theme="fresh"]{--ink:#22383a;--muted:#5d7b7c;--line:#d8eae7;--paper:#ffffff;--soft:#f3faf8;--accent:#0f8a80;--accent-hover:#0c6f68;--accent-ink:#ffffff;--accent-soft:#e2f4f1;--chip:#e4f3f0;--ok:#1d7a4a;--bg:#f2f9f7;--surface:#ffffff;--text:#22383a}
@@ -14,8 +15,6 @@ html[data-theme="fresh"]{--ink:#22383a;--muted:#5d7b7c;--line:#d8eae7;--paper:#f
 /* 换配色时让颜色渐变过去，不硬跳 */
 body,body *{transition:background-color .32s ease,color .32s ease,border-color .32s ease,box-shadow .32s ease}
 @media (prefers-reduced-motion:reduce){body,body *{transition:none}}
-.hub-page{max-width:1600px;margin:0 auto;padding:30px 34px}
-@media(max-width:760px){.hub-page{padding:16px 12px}}
 .hub-head{flex-wrap:wrap;gap:10px}
 .hub-pills{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .hub-head-right{display:flex;gap:10px;align-items:center;margin-left:auto}
