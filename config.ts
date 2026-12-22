@@ -46,6 +46,7 @@ export type CoverConfig = {
   dereverb: number;            // 换声前去混响强度 0~1（0 = 关）
   keep_backing: boolean;       // 和声保留：拆出和声不换声（audio_separator，默认关闭）
   preprocess: boolean;         // 干声预处理：去和声→去混响→降噪（默认关闭）
+  breath_remix: boolean;       // 气口回混：把换声后缺失的句间吸气按原主唱轨局部补回（默认关闭）
   fp16: boolean;               // 低精度换声（默认关 = fp32，音质好一点；开了省显存）
   keep_out_files: number;      // 自动清理：成品目录 out 最多留几个文件
   keep_out_mb: number;         // 自动清理：成品目录合计上限（MB）
@@ -97,6 +98,7 @@ export const COVER_DEFAULTS: CoverConfig = {
   dereverb: 0,
   keep_backing: false,
   preprocess: false,
+  breath_remix: false,
   fp16: false,
   keep_out_files: 40,
   keep_out_mb: 600,
@@ -178,6 +180,7 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     dereverb: num(r.dereverb, 0, 1, base.dereverb),
     keep_backing: normBool(r.keep_backing, base.keep_backing),
     preprocess: normBool(r.preprocess, base.preprocess),
+    breath_remix: normBool(r.breath_remix, base.breath_remix),
     fp16: normBool(r.fp16, base.fp16),
     keep_out_files: num(r.keep_out_files, 5, 500, base.keep_out_files, true),
     keep_out_mb: num(r.keep_out_mb, 50, 5000, base.keep_out_mb, true),

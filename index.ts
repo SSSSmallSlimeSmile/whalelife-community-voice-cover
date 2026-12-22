@@ -28,7 +28,7 @@ import { deviceInfo, engineSnapshot, getLastSwitch, isReady, spawnEngineDirect, 
 import { renderSettingsHtml } from "./ui.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.10";
+const VERSION = "0.3.11";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {
@@ -1155,7 +1155,7 @@ export function apply(ctx: Context): void {
       properties: {
         song: { type: "string", description: "歌名或文件名（可以只写一部分，比如「牵丝戏」「宙船」）" },
         voice: { type: "string", description: "音色名（见 cover_voices 的列表）：嗓子里的基础音色 furina、sandrone，或带情绪的音色 furina@慵懒、sandrone@生气（也能只写情绪名，唯一时自动配上）；也可以填 refs 目录里的 wav 文件名" },
-        pitch: { type: "integer", description: "变调半音数，默认 0；男歌女唱可以试 +3~+5，女歌男唱 -3~-5" },
+        pitch: { type: "integer", description: "变调半音数，默认 0；男歌女唱可以试 +3~+5，女歌男唱 -3~-5。有伴奏时人声和伴奏（含保留的和声）会一起等量移调，保持时长；关了 f0 时移调无效" },
         steps: { type: "integer", description: "扩散步数，省略沿用翻唱设置（初始 50）；一般 60 够用，遇到发哑可加到 80（10~80）" },
         preview_seconds: { type: "integer", description: "只唱一段试听：取多少秒（上限 600）；省略或 0 = 整首。先试听片段满意再唱整首" },
         start_seconds: { type: "integer", description: "试听片段的起点（秒），默认 0 = 从头" },

@@ -273,6 +273,7 @@ audio{width:100%;margin-top:8px}
           <label class="optcard"><input type="checkbox" id="cv-remix"><div><b>只重混音</b><small>复用上次唱好的干声和伴奏，不重新分离 / 换声 / 合成；改了混音参数（人声相对伴奏的响度）后想快速重出成品时勾。</small></div></label>
           <label class="optcard"><input type="checkbox" id="cv-keepbacking" disabled><div><b>和声保留</b><small>把和声从人声里拆出来原样保留（不换声），和声不会被染成同一把嗓子；需要 audio_separator，额外耗时十几秒到几十秒、内存占用更高。</small></div></label>
           <label class="optcard"><input type="checkbox" id="cv-preprocess"><div><b>干声预处理</b><small>换声前把干声洗干净：去和声（和声丢掉不进换声，需要 audio_separator）→ 去混响（上面没填强度时用 0.35）→ 降噪 0.35。额外耗时十几到几十秒、内存占用更高。</small></div></label>
+          <label class="optcard"><input type="checkbox" id="cv-breath"><div><b>气口回混</b><small>把换声后缺掉的句间吸气，从原主唱轨局部补回（只补无音高、宽带的短吸气，按 35% 混入，默认关闭）；需要存有原主唱轨的干声缓存，旧缓存会跳过。</small></div></label>
           <label class="optcard"><input type="checkbox" id="cv-fp16"><div><b>低精度换声（fp16）</b><small>默认关 = fp32，出声更实在；勾上省显存、略快，但弱声和转折处容易发哑。</small></div></label>
         </div>
         <p class="hub-hint" id="cv-kb-info"></p>
@@ -600,6 +601,7 @@ audio{width:100%;margin-top:8px}
       setc("cv-autof0", cp.autoF0Adjust);
       setc("cv-autoalign", cp.autoAlign);
       setc("cv-preprocess", cp.preprocess);
+      setc("cv-breath", cp.breathRemix);
       setc("cv-fp16", cp.fp16);
       var kbEl = $("cv-keepbacking");
       var kbOk = !!cp.audioSeparatorOk;
@@ -985,6 +987,7 @@ audio{width:100%;margin-top:8px}
         auto_align: $("cv-autoalign").checked,
         keep_backing: $("cv-keepbacking").disabled ? undefined : $("cv-keepbacking").checked,
         preprocess: !!($("cv-preprocess") && $("cv-preprocess").checked),
+        breath_remix: !!($("cv-breath") && $("cv-breath").checked),
         fp16: !!($("cv-fp16") && $("cv-fp16").checked)
       } };
       var j = await post("/api/cover/config", body);
@@ -1278,7 +1281,7 @@ audio{width:100%;margin-top:8px}
   $("ref-player").addEventListener("error", function () { notice("这个参考音放不了：可能不在嗓子允许的 refs 目录里，或不是有效的 wav。", "warn"); });
   $("btn-cv-sing").addEventListener("click", startSing);
   if ($("btn-cv-savecfg")) $("btn-cv-savecfg").addEventListener("click", saveCoverCfg);
-  ["cv-vocal-offset", "cv-normalize", "cv-dereverb", "cv-cfg-rate", "cv-steps", "cv-f0", "cv-autof0", "cv-autoalign", "cv-keepbacking", "cv-preprocess", "cv-fp16"].forEach(function (id) {
+  ["cv-vocal-offset", "cv-normalize", "cv-dereverb", "cv-cfg-rate", "cv-steps", "cv-f0", "cv-autof0", "cv-autoalign", "cv-keepbacking", "cv-preprocess", "cv-breath", "cv-fp16"].forEach(function (id) {
     var el = $(id);
     if (!el) return;
     var onEdit = function () { coverCfgDirty = true; };

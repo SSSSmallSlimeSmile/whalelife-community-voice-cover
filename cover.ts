@@ -172,6 +172,7 @@ export type ResolvedCover = {
   dereverb: number;
   keepBacking: boolean;
   preprocess: boolean;
+  breathRemix: boolean;
   fp16: boolean;
   autoDownload: boolean;
   downloadSource: string;
@@ -273,6 +274,7 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     dereverb: c.dereverb,
     keepBacking: c.keep_backing === true,
     preprocess: c.preprocess === true,
+    breathRemix: c.breath_remix === true,
     fp16: c.fp16 === true,
     autoDownload: c.auto_download !== false,
     downloadSource: ["auto", "bili", "gd"].includes(String(c.download_source || "").toLowerCase()) ? String(c.download_source).toLowerCase() : "auto",
@@ -1199,6 +1201,7 @@ export class CoverService {
         dereverb: s.dereverb,
         keepBacking: s.keepBacking,
         preprocess: s.preprocess,
+        breathRemix: s.breathRemix,
         fp16: s.fp16,
         audioSeparatorOk: audioSeparatorAvailable(s.python),
       },
@@ -1316,6 +1319,8 @@ export class CoverService {
     };
   }
 
+  /** 发送用压缩：WAV 超过 6 MiB 才转 MP3。码率优先 192k（96k 会把气口、齿音抹平），
+   *  还太大再退 160k / 128k。成品 WAV 原地留着，给用户对照听。 */
   private async compressForSend(s: ResolvedCover, parent: any, final: string): Promise<string> {
     let size = 0;
     try {
@@ -1325,15 +1330,19 @@ export class CoverService {
     }
     if (size <= 6 * 1024 * 1024) return final;
     const mp3 = final.replace(/\.[^./\\]+$/, "") + "_send.mp3";
-    const run = await runProcess(s.ffmpeg, [
-      "-y", "-hide_banner", "-loglevel", "error", "-i", final, "-vn", "-ac", "2",
-      "-ar", "44100", "-codec:a", "libmp3lame", "-b:a", "96k", mp3,
-    ], { timeoutMs: 300_000, env: childEnv(s, parent), signal: s.signal });
-    if (run.code === 0 && !run.timedOut) {
+    let best = "";
+    for (const br of ["192k", "160k", "128k"]) {
+      const run = await runProcess(s.ffmpeg, [
+        "-y", "-hide_banner", "-loglevel", "error", "-i", final, "-vn", "-ac", "2",
+        "-ar", "44100", "-codec:a", "libmp3lame", "-b:a", br, mp3,
+      ], { timeoutMs: 300_000, env: childEnv(s, parent), signal: s.signal });
+      if (run.code !== 0 || run.timedOut) continue;
       const info = await lstat(mp3).catch(() => null);
-      if (info?.isFile() && info.size > 1024) return mp3;
+      if (!info?.isFile() || info.size <= 1024) continue;
+      best = mp3;
+      if (info.size <= 12 * 1024 * 1024) break;
     }
-    return final;
+    return best || final;
   }
 
   async coverSong(args: any, signal?: AbortSignal): Promise<string> {
@@ -1390,6 +1399,7 @@ export class CoverService {
         ...(remixOnly ? ["--remix-only"] : []),
         ...(s.keepBacking ? ["--keep-backing"] : []),
         ...(s.preprocess ? ["--preprocess"] : []),
+        ...(s.breathRemix ? ["--breath-remix"] : []),
         ...(s.fp16 ? ["--fp16", "true"] : []),
       ], {
         env: childEnv(s, parent),
@@ -1423,6 +1433,7 @@ export class CoverService {
         + (note ? "（" + note + "）\n" : "")
         + "把下面这一行原样放进回复里，页面上会出现播放器：\n"
         + `[[voice:${sendPath}]]\n`
+        + (sendPath !== final ? `（上面这条是压缩过的发送版 MP3；无损 WAV 在本机：${final}——要对比气口、齿音等细节就听这个 WAV）\n` : "")
         + (noAcc ? "（注意：这首歌是清唱素材，本身没有伴奏，成品只有人声；可以换一首带伴奏的歌，或把同名伴奏文件放在歌曲旁边再唱。）\n" : "")
         + "回复用户时不要播报歌名、音色、用时，也不要说「唱完了，××，××的嗓子」，贴完播放器标记后说一两句自然的话或点评；事后不要重复调用。";
     } catch (error) {

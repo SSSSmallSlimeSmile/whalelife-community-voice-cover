@@ -249,43 +249,265 @@ def denoise(src, dst, strength=0.35):
 
 
 def estimate_lag_ms(orig_path, conv_path, max_ms=400):
-    """换声后的人声相对原唱人声有没有时间偏移（毫秒，正 = 换声的比原唱晚）。幅度包络互相关，10ms 一帧。"""
+    """换声后的人声相对原唱人声有没有时间偏移。返回 (lag_ms, 说明)：lag 正 = 换声的比原唱晚。
+
+    统一到 16 kHz 分析，在前 / 中 / 后各取一段 4 秒的 10 ms 幅度包络，做归一化互相关：
+    主峰够高（>0.55）、跟相隔 50 ms 以外的次峰拉开（>0.10）、峰不落在边界、
+    至少两段结论一致（差 ≤20 ms）才取中位数。安静、恒定、边界或各段对不上 → 返回 0（保持原位）。"""
     try:
         import numpy as np
         import soundfile as sf
-        a, sr = sf.read(orig_path, always_2d=True)
-        b, sr2 = sf.read(conv_path, always_2d=True)
-        if sr != sr2:
-            return 0
-        a = a.mean(axis=1)
-        b = b.mean(axis=1)
-        hop = max(1, int(sr * 0.01))
+        a, sr_a = sf.read(orig_path, always_2d=True)
+        b, sr_b = sf.read(conv_path, always_2d=True)
+        a = a.mean(axis=1).astype('float64')
+        b = b.mean(axis=1).astype('float64')
+        target = 16000
+
+        def mono16(x, sr):
+            if sr == target or len(x) == 0:
+                return x
+            n = int(round(len(x) * target / float(sr)))
+            return np.interp(np.linspace(0, len(x) - 1, max(n, 1)), np.arange(len(x)), x)
+
+        a = mono16(a, sr_a)
+        b = mono16(b, sr_b)
+        hop = int(target * 0.01)
 
         def env(x):
             n = len(x) // hop
-            if n < 10:
+            if n <= 0:
                 return np.zeros(0)
             return np.sqrt(np.mean(x[:n * hop].reshape(n, hop) ** 2, axis=1))
+
         ea = env(a)
         eb = env(b)
         n = min(len(ea), len(eb))
-        if n < 20:
-            return 0
-        ea = ea[:n] - ea[:n].mean()
-        eb = eb[:n] - eb[:n].mean()
+        if n < 100:
+            return 0, '音频太短，没法比对'
+        ea = ea[:n].astype('float64')
+        eb = eb[:n].astype('float64')
         maxlag = min(int(max_ms / 10), n // 4)
-        best_lag, best = 0, -1e30
-        for lag in range(-maxlag, maxlag + 1):
-            if lag >= 0:
-                x, y = ea[:n - lag], eb[lag:]
-            else:
-                x, y = ea[-lag:], eb[:n + lag]
-            c = float(np.dot(x, y))
-            if c > best:
-                best, best_lag = c, lag
-        return int(best_lag * 10)
-    except Exception:
-        return 0
+        wlen = min(n, 400)  # 4 秒一窗
+        starts = sorted({0, max(0, (n - wlen) // 2), max(0, n - wlen)})
+        found = []
+        for st in starts:
+            xw = ea[st:st + wlen]
+            yw = eb[st:st + wlen]
+            if xw.std() < 1e-6 or yw.std() < 1e-6:
+                continue
+            xw = xw - xw.mean()
+            yw = yw - yw.mean()
+            den = float(np.sqrt(np.sum(xw * xw) * np.sum(yw * yw)))
+            if den < 1e-9:
+                continue
+            best, best_lag = -2.0, 0
+            vals = {}
+            for lag in range(-maxlag, maxlag + 1):
+                if lag >= 0:
+                    x, y = xw[:wlen - lag], yw[lag:]
+                else:
+                    x, y = xw[-lag:], yw[:wlen + lag]
+                c = float(np.dot(x, y) / den)
+                vals[lag] = c
+                if c > best + 1e-12 or (abs(c - best) <= 1e-12 and abs(lag) < abs(best_lag)):
+                    best, best_lag = c, lag
+            if abs(best_lag) >= maxlag:
+                continue  # 峰落在边界：不是对齐，是滑出去了
+            if best < 0.55:
+                continue  # 包络不够像（静音 / 恒定 / 噪声）
+            second = max([v for k, v in vals.items() if abs(k - best_lag) > 5] or [-2.0])
+            if best - second < 0.10:
+                continue  # 主峰不突出
+            found.append(best_lag * 10)
+        if len(found) >= 2:
+            med = float(np.median(found))
+            if max(abs(f - med) for f in found) <= 20:
+                return int(med), '多段一致'
+            return 0, '各段偏移对不上（%s ms），保持原位' % '/'.join(str(f) for f in found)
+        if len(found) == 1:
+            lag = found[0]
+            return (int(lag), '仅一段可信') if abs(lag) >= 20 else (0, '偏移不到 20 ms')
+        return 0, '包络相关峰值不可信（静音、恒定或噪声），保持原位'
+    except Exception as exc:
+        return 0, '比对失败：%s' % exc
+
+
+def shift_pitch_file(src, dst, semitones, sr=44100):
+    """整轨等量移调并保持时长：asetrate 改音高 + atempo 补回速度。成功返回 True。"""
+    try:
+        f = 2.0 ** (float(semitones) / 12.0)
+        if f <= 0:
+            return False
+        atempo = min(2.0, max(0.5, 1.0 / f))
+        filt = 'asetrate=%.2f,aresample=%d,atempo=%.6f' % (sr * f, sr, atempo)
+        code, o, e = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-i', src,
+                          '-af', filt, '-ar', str(sr), '-ac', '2', '-c:a', 'pcm_s16le', dst], timeout=600)
+        return code == 0 and os.path.isfile(dst) and os.path.getsize(dst) > 44
+    except Exception as exc:
+        log('mix', '伴奏移调异常：%s' % exc)
+        return False
+
+
+def _ac_peak(frame, sr, fmin=70.0, fmax=1000.0):
+    """归一化自相关峰（看这一帧有没有可靠周期性；吸气/噪声应该很低）。"""
+    import numpy as np
+    f = frame - frame.mean()
+    e = float(np.dot(f, f))
+    if e < 1e-12:
+        return 0.0
+    lo = max(1, int(sr / fmax))
+    hi = min(len(f) - 2, int(sr / fmin))
+    if hi <= lo:
+        return 0.0
+    ac = np.correlate(f, f, mode='full')[len(f) - 1:] / e
+    return float(np.max(ac[lo:hi + 1]))
+
+
+def _flatness(frame, sr):
+    import numpy as np
+    w = frame * np.hanning(len(frame))
+    p = np.abs(np.fft.rfft(w)) ** 2
+    freqs = np.fft.rfftfreq(len(w), 1.0 / sr)
+    band = p[(freqs >= 1000) & (freqs <= 8000)] + 1e-12
+    if band.size < 8:
+        return 0.0
+    return float(np.exp(np.mean(np.log(band))) / np.mean(band))
+
+
+def breath_remix(vc_path, lead_path, align_ms, out_path, strength=0.35):
+    """气口局部回混：换声后缺失的句间吸气，按未处理的原主唱轨局部补回。
+
+    只动低能量、无可靠音高、宽带、像吸气的短段；按 strength 混合（0~1），进出一段 30 ms 余弦淡入淡出。
+    align_ms 的平移在这里一次做完。返回 (输出路径或 None, 采用段数, 候选段数)。"""
+    import numpy as np
+    import soundfile as sf
+    c, sr_c = sf.read(vc_path, always_2d=True)
+    b, sr_b = sf.read(lead_path, always_2d=True)
+    if sr_c != sr_b:
+        log('mix', '气口回混：两支采样率不同（%d / %d），跳过' % (sr_c, sr_b))
+        return None, 0, 0
+    sr = sr_c
+    c = c.astype('float64')
+    if c.ndim == 1:
+        c = c[:, None]
+    bm = b.mean(axis=1).astype('float64')  # 原主唱（单声道）
+    # 换声对齐到原主唱时间轴（晚则补零、早则裁头），长度补齐/裁到 L
+    if align_ms > 0:
+        sh = int(round(align_ms * sr / 1000.0))
+        c = np.concatenate([np.zeros((sh, c.shape[1])), c], axis=0)
+    elif align_ms < 0:
+        c = c[int(round(-align_ms * sr / 1000.0)):]
+    L = len(bm)
+    if len(c) < L:
+        c = np.concatenate([c, np.zeros((L - len(c), c.shape[1]))], axis=0)
+    c = c[:L]
+    cm = c.mean(axis=1)
+
+    hop = int(sr * 0.01)
+    win = int(sr * 0.04)
+
+    def rms_db(x):
+        n = (len(x) - win) // hop + 1 if len(x) > win else 0
+        if n <= 0:
+            return np.zeros(0)
+        idx = np.arange(n) * hop
+        cs = np.concatenate([[0.0], np.cumsum(x * x)])
+        e = (cs[idx + win] - cs[idx]) / float(win)
+        return 10.0 * np.log10(np.maximum(e, 1e-12))
+
+    lb = rms_db(bm)
+    lc = rms_db(cm)
+    n = min(len(lb), len(lc))
+    lb, lc = lb[:n], lc[:n]
+    if n < 60:
+        return None, 0, 0
+    noise = float(np.percentile(lb, 10))
+    voiced = lb > noise + 6.0
+    if int(voiced.sum()) < 20:
+        return None, 0, 0
+    v_global = float(np.median(lb[voiced]))
+    cand = (lb > noise + 6.0) & (lb > v_global - 32.0) & (lb < v_global - 8.0)
+    arr = cand.astype(bool)
+    # 合并 ≤20 ms 的空隙
+    segs = []
+    i = 0
+    while i < n:
+        if arr[i]:
+            j = i
+            while j + 1 < n and (arr[j + 1] or (j + 2 < n and arr[j + 2])):
+                j += 1
+            segs.append((i, j))
+            i = j + 1
+        else:
+            i += 1
+    cand_count = len(segs)
+    if cand_count == 0:
+        return None, 0, 0
+
+    vc_noise = float(np.percentile(lc, 10))
+    vc_voiced = lc > vc_noise + 6.0
+    mask = np.zeros(L, dtype='float64')
+    gain_arr = np.ones(L, dtype='float64')
+    accepted = 0
+    for (s0, s1) in segs:
+        dur_ms = (s1 - s0 + 1) * 10
+        if dur_ms < 100 or dur_ms > 650:
+            continue
+        a0, a1 = s0 + 3, s1 - 3  # 边界留 30 ms 保护
+        if a1 - a0 + 1 < 4:
+            continue
+        peaks, flats = [], []
+        for fi in range(a0, a1 + 1):
+            st = fi * hop
+            fr = bm[st:st + win]
+            if len(fr) < win:
+                fr = np.concatenate([fr, np.zeros(win - len(fr))])
+            peaks.append(_ac_peak(fr, sr))
+            flats.append(_flatness(fr, sr))
+        if float(np.mean([p < 0.35 for p in peaks])) < 0.8:
+            continue  # 有可靠音高的（带音高的气声、尾音、弱元音）不动
+        lo = max(0, s0 - 200)
+        hi = min(n, s1 + 201)
+        nb_f = []
+        for fi in range(lo, hi):
+            if voiced[fi] and (fi < a0 - 5 or fi > a1 + 5):
+                st = fi * hop
+                fr = bm[st:st + win]
+                if len(fr) >= win:
+                    nb_f.append(_flatness(fr, sr))
+        if len(nb_f) < 5:
+            continue
+        if float(np.median(flats)) <= float(np.percentile(nb_f, 75)):
+            continue  # 不够“宽带”，更像元音
+        vb = [lb[fi] for fi in range(lo, hi) if voiced[fi] and (fi < a0 - 5 or fi > a1 + 5)]
+        vcv = [lc[fi] for fi in range(lo, hi) if vc_voiced[fi] and (fi < a0 - 5 or fi > a1 + 5)]
+        if not vb or not vcv:
+            continue
+        V_B = float(np.median(vb))
+        V_C = float(np.median(vcv))
+        B_ev = float(np.median(lb[a0:a1 + 1]))
+        C_ev = float(np.median(lc[a0:a1 + 1]))
+        if (C_ev - V_C) >= (B_ev - V_B) - 6.0:
+            continue  # 换声侧已经有这口吸气（或只弱一点），不用补
+        g = 10.0 ** (min(6.0, max(-6.0, V_C - V_B)) / 20.0)
+        st_s = a0 * hop
+        en_s = min(L, (a1 + 1) * hop)
+        if en_s - st_s < 4:
+            continue
+        nf = max(1, min(int(sr * 0.03), (en_s - st_s) // 2))
+        ramp = np.ones(en_s - st_s, dtype='float64')
+        ramp[:nf] = 0.5 * (1 - np.cos(np.pi * np.arange(nf) / float(nf)))
+        ramp[-nf:] = 0.5 * (1 + np.cos(np.pi * (np.arange(nf) + 1) / float(nf + 1)))
+        mask[st_s:en_s] = np.maximum(mask[st_s:en_s], ramp)
+        gain_arr[st_s:en_s] = g
+        accepted += 1
+    if accepted == 0:
+        return None, 0, cand_count
+    w = float(min(1.0, max(0.0, strength))) * mask
+    y = (1.0 - w[:, None]) * c + (w * gain_arr * bm)[:, None]
+    sf.write(out_path, y.astype('float32'), sr, subtype='PCM_16')
+    return out_path, accepted, cand_count
+
 
 
 def split_backing(voc, work, model='UVR_MDXNET_KARA_2.onnx'):
@@ -365,7 +587,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--steps', type=int, default=50)
     ap.add_argument('--cfg-rate', type=float, default=0.7)
-    ap.add_argument('--pitch', type=int, default=0)
+    ap.add_argument('--pitch', type=int, default=0, help='变调半音数，默认 0；有伴奏时人声和伴奏（含保留的和声）会一起等量移调，保持时长')
     ap.add_argument('--vocal-offset-db', type=float, default=-2.0,
                     help='人声相对伴奏的响度差（LUFS）：默认 -2，即人声只比伴奏低 2 LU（人声清楚靠前）；范围 -12~0，越接近 0 人声越大')
     ap.add_argument('--work-dir', default=None)
@@ -376,17 +598,22 @@ def main():
     ap.add_argument('--no-free', action='store_true')
     ap.add_argument('--remix-only', action='store_true', help='只重混音：不分离、不换声，用上次缓存的干声和伴奏重新混（只改混音参数时用）')
     ap.add_argument('--f0-condition', type=str2bool, default=True, help='跟随原唱音高（默认开；关掉 = 不按原曲音高走）')
-    ap.add_argument('--auto-f0-adjust', type=str2bool, default=False, help='自动微调音高：把换声后的音高中位数对齐到原唱（默认关）')
+    ap.add_argument('--auto-f0-adjust', type=str2bool, default=False, help='自动微调音高：把源声有声帧的音高中位数移向参考音（默认关；歌声转换一般不开，可能把歌声拉向说话参考的音域）')
     ap.add_argument('--dereverb', type=float, default=0.0, help='换声前去混响强度 0~1（默认 0 = 不去）')
     ap.add_argument('--normalize-lufs', type=float, default=0.0, help='成品响度归一到这么多 LUFS（如 -14；0 = 不归一）')
     ap.add_argument('--auto-align', action='store_true', help='换声后对照原唱人声自动做时间偏移微调')
     ap.add_argument('--keep-backing', action='store_true', help='和声保留：把和声从人声里拆出来单独保留（不换声）再并回伴奏；需要 audio_separator')
     ap.add_argument('--preprocess', action='store_true', help='干声预处理：换声前依次去和声（丢弃和声，只留主唱）、去混响（未指定强度时用 0.35）、降噪 0.35')
+    ap.add_argument('--breath-remix', action='store_true', help='气口局部回混：把换声后缺失的句间吸气，按未处理的原主唱轨局部补回（默认关）')
     ap.add_argument('--fp16', type=str2bool, default=False, help='低精度换声（fp16）：省显存、略快，但可能出哑音；默认关 = fp32')
     ap.add_argument('--chorus', action='store_true', help='只唱高潮：自动找副歌片段（响度较满 + 旋律重复），自动算起点和时长')
     ap.add_argument('--chorus-seconds', type=float, default=30.0, help='高潮片段取多少秒（默认 30）')
     args = ap.parse_args()
     args.steps = max(10, min(80, args.steps))
+    if not args.f0_condition and (args.pitch != 0 or args.auto_f0_adjust):
+        log('prep', '关掉了「跟随原唱音高」：移调和自动微调音高不起作用，已忽略')
+        args.pitch = 0
+        args.auto_f0_adjust = False
 
     t0 = time.time()
     inp = os.path.abspath(args.input)
@@ -449,6 +676,8 @@ def main():
     c_voc = os.path.join(cdir, 'voc.wav')
     meta_path = os.path.join(cdir, 'meta.json')
     meta = cache_meta(meta_path, (c_vc, c_acc, c_voc))
+    c_lead = os.path.join(cdir, 'lead.wav')
+    lead_raw = None
     if args.remix_only and meta is None:
         raise SystemExit('没有完整可读的干声缓存。请核对歌曲、音色、步数、CFG、移调、片段和预处理等换声设置，或去掉 remix_only 先唱一次')
     voc = None
@@ -462,6 +691,7 @@ def main():
         acc = c_acc
         voc = c_voc
         no_acc = bool(meta['no_acc'])
+        lead_raw = c_lead if os.path.isfile(c_lead) else None
     else:
         cacheable = True
         if not args.no_free:
@@ -509,6 +739,7 @@ def main():
                     backing = bk
                 elif args.preprocess:
                     log('separate', '干声预处理：和声已去掉，只用主唱轨换声')
+        lead_raw = voc  # 未清理的原主唱（气口回混用）
 
         dr = float(args.dereverb)
         if args.preprocess and dr <= 0:
@@ -552,6 +783,17 @@ def main():
                 cacheable = False
                 log('separate', '和声并回伴奏失败，按无和声继续：' + (me or mo)[-200:])
 
+        if args.pitch != 0 and not no_acc:
+            shifted_acc = os.path.join(work, 'acc_pitch.wav')
+            if shift_pitch_file(acc, shifted_acc, args.pitch):
+                acc = shifted_acc
+                log('mix', '伴奏（含保留和声）等量移调 %+d 半音，保持时长' % args.pitch)
+            else:
+                cacheable = False
+                log('mix', '伴奏移调失败，按原调伴奏继续（人声和伴奏会差 %+d 半音）' % args.pitch)
+        elif args.pitch != 0 and no_acc:
+            log('mix', '清唱素材没有伴奏，移调只作用在人声')
+
         # 3. Seed-VC 换音色
         vc_dir = os.path.join(work, 'vc')
         os.makedirs(vc_dir, exist_ok=True)
@@ -588,12 +830,16 @@ def main():
                 os.remove(meta_path)
             except FileNotFoundError:
                 pass
-            for src, dst in ((vc_wav, c_vc), (acc, c_acc), (voc, c_voc)):
+            pairs = [(vc_wav, c_vc), (acc, c_acc), (voc, c_voc)]
+            if lead_raw and os.path.isfile(lead_raw):
+                pairs.append((lead_raw, c_lead))
+            for src, dst in pairs:
                 shutil.copyfile(src, dst + '.tmp')
                 os.replace(dst + '.tmp', dst)
             with open(meta_path + '.tmp', 'w', encoding='utf-8') as f:
                 json.dump({'no_acc': bool(no_acc), 'dur': dur, 'steps': args.steps, 'cfg': args.cfg_rate,
-                           'pitch': args.pitch, 'start': args.start, 'duration': args.duration}, f)
+                           'pitch': args.pitch, 'start': args.start, 'duration': args.duration,
+                           'lead': bool(lead_raw and os.path.isfile(c_lead))}, f)
             os.replace(meta_path + '.tmp', meta_path)
             log('cache', '干声已缓存（改混音参数可直接重混）：%s' % ckey)
         except Exception as exc:
@@ -605,17 +851,36 @@ def main():
     # 时间对齐：换声后的人声相对原唱有没有偏移（正数 = 换声的晚了，要往前裁）
     align_ms = 0
     if args.auto_align and voc and os.path.isfile(voc):
-        lag = estimate_lag_ms(voc, vc_wav)
-        align_ms = -lag if abs(lag) <= 400 else 0
-        log('mix', '对齐：换声后相对原唱偏移 %+d ms → 偏移量 %+d ms' % (lag, align_ms))
+        lag, why = estimate_lag_ms(voc, vc_wav)
+        if lag and abs(lag) <= 400:
+            align_ms = -lag
+            log('mix', '对齐：换声后相对原唱偏移 %+d ms → 偏移量 %+d ms（%s）' % (lag, align_ms, why))
+        else:
+            log('mix', '对齐：%s → 保持原位' % why)
+    vc_in = vc_wav
+    if args.breath_remix:
+        if lead_raw and os.path.isfile(lead_raw):
+            try:
+                bp, n_used, n_cand = breath_remix(vc_wav, lead_raw, align_ms, os.path.join(work, 'vc_breath.wav'))
+            except Exception as exc:
+                bp, n_used, n_cand = None, 0, 0
+                log('mix', '气口回混失败，按原样混：%s' % exc)
+            if bp:
+                vc_in = bp
+                log('mix', '气口回混：候选 %d 段，回混 %d 段（对齐已在此步完成）' % (n_cand, n_used))
+            else:
+                log('mix', '气口回混：没有可信的吸气段（候选 %d 段），按原样混' % n_cand)
+        else:
+            log('mix', '气口回混：没有未处理的原主唱轨（旧缓存或缺轨），跳过')
     shift = ''
-    if align_ms > 0:
-        shift = 'adelay=%d:all=1,' % align_ms
-    elif align_ms < 0:
-        shift = 'atrim=start=%.3f,asetpts=PTS-STARTPTS,' % (-align_ms / 1000.0)
+    if vc_in == vc_wav:
+        if align_ms > 0:
+            shift = 'adelay=%d:all=1,' % align_ms
+        elif align_ms < 0:
+            shift = 'atrim=start=%.3f,asetpts=PTS-STARTPTS,' % (-align_ms / 1000.0)
     # 用带门限的积分响度（LUFS）对齐：人声落在 acc + offset_db
     voc_db = loudness_lufs(voc) if voc else None
-    vc_db = loudness_lufs(vc_wav)
+    vc_db = loudness_lufs(vc_in)
     acc_db = loudness_lufs(acc)
     offset_db = max(-12.0, min(6.0, float(args.vocal_offset_db)))
     gain_db = 0.0
@@ -634,7 +899,7 @@ def main():
         ('%.1f' % target_db) if target_db is not None else '未知',
         offset_db, gain_db))
     code, mo, me = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error',
-                        '-i', vc_wav, '-i', acc,
+                        '-i', vc_in, '-i', acc,
                         '-filter_complex',
                         '[0:a]' + shift + 'aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,'
                         'volume=%.2fdB[v];' % gain_db +
