@@ -29,7 +29,7 @@ import type { EngineStart } from "./device.ts";
 import { renderSettingsHtml } from "./ui.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.16";
+const VERSION = "0.3.18";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {

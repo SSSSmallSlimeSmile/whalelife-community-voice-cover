@@ -865,6 +865,11 @@ def main():
             raise RuntimeError('Seed-VC 换音色内存不足（CUDA out of memory，退出码 %d）。系统当前可用内存 %s。'
                                '建议：关掉些占内存的软件再重试，或只唱片段；把「低精度换声（fp16）」勾上也能省内存。'
                                % (code, ('%.1f GB' % _a) if _a is not None else '未知'))
+        if code != 0 and (code & 0xFFFFFFFF) in (0xC0000005, 0xC0000409):
+            _a = avail_commit_gb()
+            raise RuntimeError('Seed-VC 进程崩溃（退出码 %d，访问冲突）。常见原因是显存不够：别的程序占着显卡'
+                               '（ComfyUI、浏览器硬件加速等）时，模型加载阶段就会直接崩。系统当前可用内存 %s。'
+                               '建议：先关掉占显存的程序再试，或只唱片段。' % (code, ('%.1f GB' % _a) if _a is not None else '未知'))
         if code != 0:
             raise RuntimeError('Seed-VC 失败（退出码 %d）：%s' % (code, (se or so)[-600:]))
         if use_fp16 and not args.fp16:
@@ -881,7 +886,7 @@ def main():
         # 写干声缓存（换好的干声 + 伴奏），下次同参数可直接重混
         try:
             if not cacheable:
-                raise RuntimeError('预处理或和声步骤降级，跳过缓存')
+                raise RuntimeError('本次不写干声缓存（预处理/和声降级，或 fp16 降级）')
             os.makedirs(cdir, exist_ok=True)
             try:
                 os.remove(meta_path)
@@ -900,7 +905,7 @@ def main():
             os.replace(meta_path + '.tmp', meta_path)
             log('cache', '干声已缓存（改混音参数可直接重混）：%s' % ckey)
         except Exception as exc:
-            log('cache', '干声缓存写失败（不影响成品）：%s' % exc)
+            log('cache', '干声缓存未写（不影响成品）：%s' % exc)
 
     # 4. 混回伴奏（以伴奏响度为准，人声落在 acc + vocal_offset_db：默认 -2 LU，人声靠前不被伴奏埋）
     log('mix', '把新的人声混回伴奏…')

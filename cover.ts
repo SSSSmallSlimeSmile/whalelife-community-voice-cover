@@ -391,7 +391,12 @@ export async function pauseSoulEngine(parentCfg: any, log?: (msg: string) => voi
       .then((r) => (r.ok ? r.json() : null)).catch(() => null);
     if (!h || typeof h !== "object" || (h.engine === undefined && h.ok === undefined)) return false;
     log?.("[vram] 翻唱前先请嗓子引擎让出显存（gsv 常驻约占 4 GB，Seed-VC 换整首要大块显存）…");
-    await fetch(`${ep.base}/control?command=exit`, { signal: AbortSignal.timeout(3000) }).catch(() => null);
+    const ctlOk = await fetch(`${ep.base}/control?command=exit`, { signal: AbortSignal.timeout(3000) })
+      .then((r) => r.ok).catch(() => false);
+    if (!ctlOk) {
+      log?.("[vram] 请嗓子让出显存的 /control?command=exit 没成功（引擎可能还会占着显存），不阻塞翻唱，继续");
+      return false;
+    }
     for (let i = 0; i < 30; i++) {
       await new Promise((r) => setTimeout(r, 300));
       const up = await fetch(`${ep.base}/health`, { signal: AbortSignal.timeout(800) }).then(() => true).catch(() => false);
@@ -540,9 +545,11 @@ export async function scanSongs(s: ResolvedCover, force = false): Promise<SongRo
     for (const ent of entries) {
       if (s.signal?.aborted) return;
       const full = join(dir, String(ent.name));
-      if (ent.isDirectory() && !ent.name.startsWith("_bili_tmp")) {
+      // 跳过临时目录 _bili_tmp* 和低音质备份目录 _low_quality（auto_hq_source 挪进去的旧文件不能当歌扫进曲库）
+      if (ent.isDirectory() && !ent.name.startsWith("_bili_tmp") && ent.name !== LOW_QUALITY_DIR) {
         await walk(full, root);
-      } else if (ent.isFile() && AUDIO_EXTS.has(extname(full).toLowerCase())) {
+      } else if (ent.isFile() && !ent.name.startsWith("_hq_") && AUDIO_EXTS.has(extname(full).toLowerCase())) {
+        // _hq_*.mp3 是低音质复搜的临时文件，崩了留下的残留也不算曲库
         try {
           const info = await stat(full);
           if (!info.size) continue;
@@ -1084,7 +1091,12 @@ async function upgradeIfLowQuality(s: ResolvedCover, parentCfg: any, query: stri
   }
   const skip = new Set<string>();
   if (String(res.source || "").startsWith("bili/")) skip.add(String(res.source).slice(5));
-  const hq = await searchHqSource(s, parentCfg, query, skip, true);
+  let hq: any = null;
+  try {
+    hq = await searchHqSource(s, parentCfg, query, skip, true);
+  } catch {
+    hq = null; // 被取消/网络异常等：下面会把备份的旧文件改回原位，别让 res.path 指向一个不存在的文件
+  }
   if (hq?.ok) {
     try {
       if (resolve(String(hq.path)) !== resolve(path)) {
@@ -1591,7 +1603,10 @@ export class CoverService {
       const remixOnly = normBool(args?.remix_only, false);
       const voiceStem = voice.label.replace(/[\\/:*?"<>|]+/g, "_");
       const safeSong = song.stem.replace(/[^\w\u4e00-\u9fff.-]+/g, "_").slice(0, 60);
-      const kindTag = `${chorus ? "_高潮" : clipSec ? "_片段" : ""}${remixOnly ? "_重混" : ""}`;
+      // 复用前缀与文件名都带上片段范围 / 高潮秒数 / 移调：同歌同音色不同片段不能再串用（旧的 _片段 无范围标签，匹配不到会重唱）。
+      const rangeTag = chorus ? `_高潮${chorusSec}` : clipSec ? `_片段${clipStart}-${clipSec}` : "";
+      const pitchTag = pitch ? (pitch > 0 ? `_升${pitch}` : `_降${Math.abs(pitch)}`) : "";
+      const kindTag = `${rangeTag}${remixOnly ? "_重混" : ""}${pitchTag}`;
       // 作品复用：同一首歌 + 同一音色 + 同类型（整首 / 片段 / 高潮 / 重混）之前唱过 → 直接复用输出目录里的成品。
       if (s.reuseExisting && !remixOnly && !normBool(args?.force, false)) {
         const reused = await findReusableCover(s, `${safeSong}_${voiceStem}${kindTag}_hub-`);
