@@ -236,6 +236,9 @@ audio{width:100%;margin-top:8px}
           <label class="field"><span>变调半音 <em>男歌女唱 +3~+5，女歌男唱 -3~-5</em></span><input id="cv-pitch" type="number" min="-12" max="12" step="1" value="0"></label>
           <label class="field"><span>扩散步数 <em>默认 50；一般 60 够用，发哑可加到 80（10–80）</em></span><input id="cv-steps" type="number" min="10" max="80" step="1" value="50"></label>
         </div>
+        <div class="opts">
+          <label class="optcard"><input type="checkbox" id="cv-reuse"><div><b>作品复用</b><small>同一首歌 + 同一音色 + 同类型之前唱过，就直接复用输出目录里的成品、不再重新唱（默认开）；要重唱一遍时说「重唱」，我调用时会带 force。</small></div></label>
+        </div>
         <div class="hr sep"></div>
         <h3 class="sub-h">唱哪一段 <small>整首 / 手动片段 / 自动找高潮</small></h3>
         <div class="row2">
@@ -274,6 +277,10 @@ audio{width:100%;margin-top:8px}
           <label class="optcard"><input type="checkbox" id="cv-preprocess"><div><b>干声预处理</b><small>换声前把干声洗干净：去和声（和声丢掉不进换声，需要 audio_separator）→ 去混响（上面没填强度时用 0.35）→ 降噪 0.35。额外耗时十几到几十秒、内存占用更高。</small></div></label>
           <label class="optcard"><input type="checkbox" id="cv-breath"><div><b>气口回混</b><small>把换声后缺掉的句间吸气，从原主唱轨局部补回（只补无音高、宽带的短吸气，按 35% 混入，默认关闭）；需要存有原主唱轨的干声缓存，旧缓存会跳过。</small></div></label>
           <label class="optcard"><input type="checkbox" id="cv-fp16"><div><b>低精度换声（fp16）</b><small>默认关 = fp32，出声更实在；勾上省显存、略快，但弱声和转折处容易发哑。</small></div></label>
+          <label class="optcard"><input type="checkbox" id="cv-warmth"><div><b>暖化 / 去尖锐</b><small>换声后补一点中低频（320Hz +4dB）、压一点 1kHz 的硬感和 6kHz 以上的高频毛刺（Seed-VC 换出来的干声偏薄偏亮）；强度按倍数乘，响度会自动补回来。默认开。</small></div></label>
+        </div>
+        <div class="row2">
+          <label class="field"><span>暖化强度 <em>0~1.5；1.0 = 标准（320Hz +4dB / 1kHz −2dB / 6kHz −2dB），0 = 等于关</em></span><input id="cv-warmth-str" type="number" min="0" max="1.5" step="0.05" value="1"></label>
         </div>
         <p class="hub-hint" id="cv-kb-info"></p>
         <div class="row">
@@ -344,6 +351,7 @@ audio{width:100%;margin-top:8px}
         <section class="card">
           <h2>在线找歌设置 <small>本地曲库搜不到时，去网上找带人声歌词的版本</small></h2>
           <label class="check"><input type="checkbox" id="lib-autodl"><span>自动上网找歌 <em>翻唱 / 下载时曲库里没有（或只有纯音乐 / 伴奏），就自动上网找并下载</em></span></label>
+          <label class="check"><input type="checkbox" id="lib-autohq"><span>低音质自动复搜 <em>下载到高频缺失的低音质版本时（被糊过 / 翻录的），先挪到 _low_quality 备份，再按「修复 / 高音质 / 无损」多搜几轮换个好的（最多 8 次）</em></span></label>
           <div class="row2">
             <label class="field"><span>在线来源 <em>先试哪个</em></span>
               <select id="lib-source">
@@ -602,6 +610,9 @@ audio{width:100%;margin-top:8px}
       setc("cv-preprocess", cp.preprocess);
       setc("cv-breath", cp.breathRemix);
       setc("cv-fp16", cp.fp16);
+      setc("cv-warmth", cp.warmth);
+      setv("cv-warmth-str", cp.warmthStrength);
+      setc("cv-reuse", cp.reuseExisting);
       var kbEl = $("cv-keepbacking");
       var kbOk = !!cp.audioSeparatorOk;
       if (kbEl) { kbEl.disabled = !kbOk; kbEl.checked = kbOk && !!cp.keepBacking; }
@@ -987,7 +998,10 @@ audio{width:100%;margin-top:8px}
         keep_backing: $("cv-keepbacking").disabled ? undefined : $("cv-keepbacking").checked,
         preprocess: !!($("cv-preprocess") && $("cv-preprocess").checked),
         breath_remix: !!($("cv-breath") && $("cv-breath").checked),
-        fp16: !!($("cv-fp16") && $("cv-fp16").checked)
+        fp16: !!($("cv-fp16") && $("cv-fp16").checked),
+        warmth: !!($("cv-warmth") && $("cv-warmth").checked),
+        warmth_strength: coverNumber("cv-warmth-str"),
+        reuse_existing: !!($("cv-reuse") && $("cv-reuse").checked)
       } };
       var j = await post("/api/cover/config", body);
       coverCfgDirty = false;
@@ -1063,6 +1077,7 @@ audio{width:100%;margin-top:8px}
     }
     if (!libDirty) {
       var ad = $("lib-autodl"); if (ad) ad.checked = c.autoDownload !== false;
+    var ahq = $("lib-autohq"); if (ahq) ahq.checked = c.autoHqSource !== false;
       var ls = $("lib-source"); if (ls) ls.value = c.downloadSource || "auto";
       var dd = $("lib-dl-dir"); if (dd) dd.value = c.downloadDir || "";
     }
@@ -1113,7 +1128,8 @@ audio{width:100%;margin-top:8px}
       var j = await post("/api/library/settings", {
         auto_download: $("lib-autodl").checked,
         download_source: $("lib-source").value,
-        download_dir: $("lib-dl-dir").value.trim()
+        download_dir: $("lib-dl-dir").value.trim(),
+        auto_hq_source: $("lib-autohq").checked
       });
       libDirty = false;
       if (j.data && j.data.state) { S = j.data.state; render(); }
@@ -1280,7 +1296,7 @@ audio{width:100%;margin-top:8px}
   $("ref-player").addEventListener("error", function () { notice("这个参考音放不了：可能不在嗓子允许的 refs 目录里，或不是有效的 wav。", "warn"); });
   $("btn-cv-sing").addEventListener("click", startSing);
   if ($("btn-cv-savecfg")) $("btn-cv-savecfg").addEventListener("click", saveCoverCfg);
-  ["cv-vocal-offset", "cv-normalize", "cv-dereverb", "cv-cfg-rate", "cv-steps", "cv-f0", "cv-autof0", "cv-autoalign", "cv-keepbacking", "cv-preprocess", "cv-breath", "cv-fp16"].forEach(function (id) {
+  ["cv-vocal-offset", "cv-normalize", "cv-dereverb", "cv-cfg-rate", "cv-steps", "cv-f0", "cv-autof0", "cv-autoalign", "cv-keepbacking", "cv-preprocess", "cv-breath", "cv-fp16", "cv-warmth", "cv-warmth-str", "cv-reuse"].forEach(function (id) {
     var el = $(id);
     if (!el) return;
     var onEdit = function () { coverCfgDirty = true; };
@@ -1319,7 +1335,7 @@ audio{width:100%;margin-top:8px}
   $("btn-lib-online").addEventListener("click", function () { libSearch(true); });
   $("lib-q").addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); libSearch(false); } });
   $("lib-add").addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); libAddFromInput(); } });
-  ["lib-autodl", "lib-source", "lib-dl-dir"].forEach(function (id) {
+  ["lib-autodl", "lib-source", "lib-dl-dir", "lib-autohq"].forEach(function (id) {
     var el = $(id);
     if (!el) return;
     var onEdit = function () { libDirty = true; };

@@ -52,6 +52,10 @@ export type CoverConfig = {
   preprocess: boolean;         // 干声预处理：去和声→去混响→降噪（默认关闭）
   breath_remix: boolean;       // 气口回混：把换声后缺失的句间吸气按原主唱轨局部补回（默认关闭）
   fp16: boolean;               // 低精度换声（默认关 = fp32，音质好一点；开了省显存）
+  warmth: boolean;             // 暖化/去尖锐：换声后补一点中低频、压一点高频毛刺（默认开）
+  warmth_strength: number;     // 暖化强度 0~1.5（默认 1.0）
+  reuse_existing: boolean;     // 作品复用：同一首歌 + 同音色 + 同类型之前唱过，直接复用成品（默认开）
+  auto_hq_source: boolean;     // 低音质自动复搜：下载到高频缺失的低音质版本时，自动加「修复/高音质/无损」再搜（默认开）
   keep_out_files: number;      // 自动清理：成品目录 out 最多留几个文件
   keep_out_mb: number;         // 自动清理：成品目录合计上限（MB）
   keep_cache_dirs: number;     // 自动清理：干声缓存 cache/dub 最多留几个目录
@@ -104,6 +108,10 @@ export const COVER_DEFAULTS: CoverConfig = {
   preprocess: false,
   breath_remix: false,
   fp16: false,
+  warmth: true,
+  warmth_strength: 1.0,
+  reuse_existing: true,
+  auto_hq_source: true,
   keep_out_files: 40,
   keep_out_mb: 600,
   keep_cache_dirs: 24,
@@ -186,6 +194,10 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     preprocess: normBool(r.preprocess, base.preprocess),
     breath_remix: normBool(r.breath_remix, base.breath_remix),
     fp16: normBool(r.fp16, base.fp16),
+    warmth: normBool(r.warmth, base.warmth),
+    warmth_strength: num(r.warmth_strength, 0, 1.5, base.warmth_strength),
+    reuse_existing: normBool(r.reuse_existing, base.reuse_existing),
+    auto_hq_source: normBool(r.auto_hq_source, base.auto_hq_source),
     keep_out_files: num(r.keep_out_files, 5, 500, base.keep_out_files, true),
     keep_out_mb: num(r.keep_out_mb, 50, 5000, base.keep_out_mb, true),
     keep_cache_dirs: num(r.keep_cache_dirs, 2, 500, base.keep_cache_dirs, true),

@@ -29,7 +29,7 @@ import type { EngineStart } from "./device.ts";
 import { renderSettingsHtml } from "./ui.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.15";
+const VERSION = "0.3.16";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {
@@ -919,6 +919,7 @@ export function apply(ctx: Context): void {
       }
       if ("auto_download" in body) patch.auto_download = normBool(body.auto_download, own.cover.auto_download);
       if (body && "download_dir" in body) patch.download_dir = String(body.download_dir || "").trim();
+      if ("auto_hq_source" in body) patch.auto_hq_source = normBool(body.auto_hq_source, own.cover.auto_hq_source);
       // 自动清理的上限（曲库页「自动清理」）：成品最多几个、合计多少 MB、干声缓存最多几个
       const numField = (key: string, lo: number, hi: number, label: string) => {
         if (!body || !(key in body)) return undefined;
@@ -933,7 +934,7 @@ export function apply(ctx: Context): void {
       if (kof !== undefined) patch.keep_out_files = kof;
       if (kom !== undefined) patch.keep_out_mb = kom;
       if (kcd !== undefined) patch.keep_cache_dirs = kcd;
-      if (!Object.keys(patch).length && body?.prune !== true) throw bad("没有要保存的项（download_source / auto_download / download_dir / keep_out_files / keep_out_mb / keep_cache_dirs，或 prune）");
+      if (!Object.keys(patch).length && body?.prune !== true) throw bad("没有要保存的项（download_source / auto_download / auto_hq_source / download_dir / keep_out_files / keep_out_mb / keep_cache_dirs，或 prune）");
       if (Object.keys(patch).length) {
         own.cover = normalizeCover({ ...own.cover, ...patch }, own.cover);
         await writeOwn(ctx, own);
@@ -1150,7 +1151,7 @@ export function apply(ctx: Context): void {
       + "耗时较长（30 秒片段约 40 秒，整首歌 3~5 分钟），一次只能唱一首，调用后耐心等结果、不要重复调用。"
       + "chorus=true 只唱高潮：脚本自动找副歌那一小段，几十秒出结果——用户说「唱高潮」「来一段副歌」「只唱高潮部分」时就带 chorus 和 chorus_seconds（默认 30 秒），不用猜几分几秒。"
       + "曲库里没有这首歌、或只有纯音乐/伴奏/没人声歌词的版本时，会自动先去哔哩哔哩搜索下载、再去 GD 音乐台搜索下载带人声歌词的版本（存到下载目录）然后直接翻唱；"
-      + "若结果说没有可唱的版本，就告诉用户这首歌只找到纯音乐/伴奏、唱不了，请用户换一首有歌词的歌。",
+      + "同一首歌 + 同一音色 + 同类型之前已经唱过时，会直接复用输出目录里的成品（不重新唱）；用户要「重唱一遍」时带 force:true。若结果说没有可唱的版本，就告诉用户这首歌只找到纯音乐/伴奏、唱不了，请用户换一首有歌词的歌。",
     schema: {
       type: "object",
       properties: {
@@ -1163,6 +1164,7 @@ export function apply(ctx: Context): void {
         chorus: { type: "boolean", description: "只唱高潮：自动找这首歌的副歌片段（最响、旋律反复出现的那段），不用给起点；用户说「唱高潮/唱副歌/来一段高潮」时用" },
         chorus_seconds: { type: "integer", description: "高潮片段取多少秒，默认 30（15~60）；配合 chorus 使用" },
         remix_only: { type: "boolean", description: "只重混音：复用上次唱好的干声和伴奏，不重新分离/换声/合成，只按当前的混音参数重出成品（改了人声相对伴奏的响度后想快速重混时用）；上一次必须先完整唱过一次" },
+        force: { type: "boolean", description: "强制重唱：默认同一首歌 + 同一音色 + 同类型之前唱过会直接复用成品（不再重新唱）；用户明确说「重唱一遍」「重新唱」时带 force:true 才重新跑" },
       },
       required: ["song"],
     },

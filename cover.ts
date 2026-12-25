@@ -7,7 +7,7 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, rmdir, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import {
   BUSY_FILE, HERE, IS_WIN, OWN_DATA, WL_ROOT, ensureOwnData, gsvEndpoint, normalizeDeviceValue, readOwn,
@@ -42,6 +42,11 @@ const INSTR_WORDS = [
   "吉他曲", "小提琴", "大提琴", "管弦", "交响", "铃声", "彩铃", "试听", "鼓谱", "伴奏带",
 ];
 const GOOD_WORDS = ["无损", "hi-res", "hires", "hi res", "音质", "vocal", "原曲", "完整版", "演唱"];
+// 音源高频（6.5kHz 以上）相对全频段的平均能量差低于它就当成「被低通 / 翻录糊掉」的版本
+const HF_RATIO_MIN_DB = -27.0;
+const HQ_QUERY_SUFFIXES = ["修复", "高音质", "无损"];
+const HQ_MAX_TRIES = 8;
+const LOW_QUALITY_DIR = "_low_quality";
 
 // ── 小工具 ──────────────────────────────────────────────
 
@@ -174,6 +179,10 @@ export type ResolvedCover = {
   preprocess: boolean;
   breathRemix: boolean;
   fp16: boolean;
+  warmth: boolean;
+  warmthStrength: number;
+  reuseExisting: boolean;
+  autoHqSource: boolean;
   autoDownload: boolean;
   downloadSource: string;
   ffmpeg: string;
@@ -276,6 +285,10 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     preprocess: c.preprocess === true,
     breathRemix: c.breath_remix === true,
     fp16: c.fp16 === true,
+    warmth: c.warmth !== false,
+    warmthStrength: typeof c.warmth_strength === "number" ? Math.max(0, Math.min(1.5, c.warmth_strength)) : 1,
+    reuseExisting: c.reuse_existing !== false,
+    autoHqSource: c.auto_hq_source !== false,
     autoDownload: c.auto_download !== false,
     downloadSource: ["auto", "bili", "gd"].includes(String(c.download_source || "").toLowerCase()) ? String(c.download_source).toLowerCase() : "auto",
     ffmpeg: c.ffmpeg || process.env.WHALELIFE_FFMPEG || "ffmpeg",
@@ -366,6 +379,34 @@ export function childEnv(s: ResolvedCover, _parentCfg: any, extra: Record<string
     ...extra,
   };
 }
+
+/** 翻唱前请嗓子引擎先让出显存。
+ *  8 GB 卡上 Seed-VC 用 fp32 换整首要大块显存，嗓子引擎常驻要占 4 GB 左右；不停掉它，换声会在
+ *  分配显存时报 CUDA out of memory（或系统页面文件撑爆）。停掉后嗓子下次合成会按需自己把引擎拉起。
+ *  只发 gsv_server 自己的 /control?command=exit（先 /health 确认对面是 gsv），不动别的进程；失败不影响翻唱。 */
+export async function pauseSoulEngine(parentCfg: any, log?: (msg: string) => void): Promise<boolean> {
+  try {
+    const ep = gsvEndpoint(parentCfg);
+    const h: any = await fetch(`${ep.base}/health`, { signal: AbortSignal.timeout(1500) })
+      .then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    if (!h || typeof h !== "object" || (h.engine === undefined && h.ok === undefined)) return false;
+    log?.("[vram] 翻唱前先请嗓子引擎让出显存（gsv 常驻约占 4 GB，Seed-VC 换整首要大块显存）…");
+    await fetch(`${ep.base}/control?command=exit`, { signal: AbortSignal.timeout(3000) }).catch(() => null);
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 300));
+      const up = await fetch(`${ep.base}/health`, { signal: AbortSignal.timeout(800) }).then(() => true).catch(() => false);
+      if (!up) {
+        log?.("[vram] 嗓子引擎已让出显存（翻唱完按需再起）");
+        return true;
+      }
+    }
+    log?.("[vram] 嗓子引擎 9 秒内没退出，不阻塞翻唱，继续");
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 
 export async function ensureCoverDirs(s: ResolvedCover): Promise<void> {
   ensureOwnData();
@@ -932,8 +973,151 @@ async function gdDownload(s: ResolvedCover, parentCfg: any, query: string): Prom
   return null;
 }
 
-/** B 站优先，GD 音乐台兜底；返回第一个确认有人声歌词的版本。 */
+// ── 音源音质（高频占比）──
+
+const hfCache = new Map<string, { mtime: number; size: number; ratio: number | null }>();
+const MEAN_VOL_RE = /mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/g;
+
+function parseMeanVolume(text: string): number | null {
+  const hits = [...String(text ?? "").matchAll(MEAN_VOL_RE)].map((m) => Number(m[1]));
+  return hits.length ? hits[hits.length - 1] : null;
+}
+
+/** 粗测一首歌的高频保留：6.5kHz 以上相对全频段的平均能量差（dB），正常 192k+ 音源约 -15~-22，被糊过的常低于 -30。 */
+async function measureHfRatio(s: ResolvedCover, path: string): Promise<number | null> {
+  if (!existsSync(s.ffmpeg) && s.ffmpeg !== "ffmpeg") return null;
+  const vals: (number | null)[] = [];
+  for (const af of ["volumedetect", "highpass=f=6500,volumedetect"]) {
+    const run = await runProcess(s.ffmpeg, ["-hide_banner", "-nostats", "-t", "90", "-i", path, "-af", af, "-f", "null", "-"], {
+      timeoutMs: 90_000,
+      env: childEnv(s, {}),
+      signal: s.signal,
+    });
+    if (run.timedOut) return null;
+    vals.push(parseMeanVolume(run.output));
+  }
+  const [full, hf] = vals;
+  if (full === null || hf === null || full <= -70) return null;
+  return Math.round((hf - full) * 10) / 10;
+}
+
+function hqTmpPath(s: ResolvedCover): string {
+  return join(s.downloadDir, `_hq_${Date.now().toString(36)}${randomBytes(4).toString("hex")}.mp3`);
+}
+
+/** 再上网找一遍高音质（高频完整）的版本：B 站按原歌名 +「修复/高音质/无损」多搜几轮，GD 兜底。 */
+async function searchHqSource(
+  s: ResolvedCover, parentCfg: any, q: string, skipBvids: Set<string> = new Set(), includeGd = true,
+): Promise<any | null> {
+  const seen = new Set<string>([...skipBvids].map((x) => x.toLowerCase()));
+  const cands: any[] = [];
+  const queries = [q, ...HQ_QUERY_SUFFIXES.map((suf) => `${q} ${suf}`)];
+  for (const query of queries) {
+    let rows: any[] = [];
+    try {
+      rows = await biliSearch(query, s.signal);
+    } catch {
+      rows = [];
+    }
+    for (const r of rows) {
+      const bvid = String(r.bvid || "");
+      if (!bvid || seen.has(bvid.toLowerCase())) continue;
+      if (!(r.duration >= 20 && r.duration <= 900)) continue;
+      if (isInstrumental(r.title, r.author)) continue;
+      const score = scoreSong(r.title, r.author, q, r.play);
+      if (score < 0) continue;
+      seen.add(bvid.toLowerCase());
+      cands.push({ ...r, score });
+    }
+  }
+  cands.sort((a, b) => b.score - a.score);
+  let tried = 0;
+  for (const cand of cands) {
+    if (tried >= HQ_MAX_TRIES) break;
+    tried += 1;
+    const tmp = hqTmpPath(s);
+    if (!(await biliDownload(s, parentCfg, cand.bvid, tmp))) {
+      await unlink(tmp).catch(() => undefined);
+      continue;
+    }
+    const ratio = await measureHfRatio(s, tmp);
+    if (ratio !== null && ratio < HF_RATIO_MIN_DB) {
+      await unlink(tmp).catch(() => undefined);
+      continue;
+    }
+    return { ok: true, path: tmp, title: cand.title, artist: cand.author, source: `bili/${cand.bvid}`, size: (await stat(tmp)).size, hfDb: ratio };
+  }
+  if (includeGd) {
+    try {
+      const gd = await gdDownload(s, parentCfg, q);
+      if (gd?.ok && gd.path) {
+        const ratio = await measureHfRatio(s, gd.path);
+        if (ratio !== null && ratio < HF_RATIO_MIN_DB) await unlink(gd.path).catch(() => undefined);
+        else return { ...gd, hfDb: ratio };
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+/** 下载结果音质检查：低音质（高频缺失）且开了 auto_hq_source → 备份到 _low_quality 再复搜高音质替换。 */
+async function upgradeIfLowQuality(s: ResolvedCover, parentCfg: any, query: string, res: any): Promise<any> {
+  if (!res?.ok || !s.autoHqSource) return res;
+  const path = String(res.path || "");
+  if (!path || !existsSync(path)) return res;
+  const st = await stat(path).catch(() => null);
+  if (!st) return res;
+  const key = `${path.toLowerCase()}|${st.mtimeMs}`;
+  const cached = hfCache.get(key);
+  const ratio = cached ? cached.ratio : await measureHfRatio(s, path);
+  if (!cached && ratio !== null) hfCache.set(key, { mtime: st.mtimeMs, size: st.size, ratio });
+  if (ratio === null || ratio >= HF_RATIO_MIN_DB) return { ...res, hfDb: ratio ?? undefined };
+  const lowDir = join(s.downloadDir, LOW_QUALITY_DIR);
+  await mkdir(lowDir, { recursive: true }).catch(() => undefined);
+  const backup = join(lowDir, `${basename(path, extname(path))}_${Date.now().toString(36)}${extname(path)}`);
+  try {
+    await rename(path, backup);
+  } catch {
+    return { ...res, lowQuality: true, hfDb: ratio };
+  }
+  const skip = new Set<string>();
+  if (String(res.source || "").startsWith("bili/")) skip.add(String(res.source).slice(5));
+  const hq = await searchHqSource(s, parentCfg, query, skip, true);
+  if (hq?.ok) {
+    try {
+      if (resolve(String(hq.path)) !== resolve(path)) {
+        await writeFile(path, await readFile(hq.path));
+        await unlink(hq.path).catch(() => undefined);
+      }
+      const size = (await stat(path)).size;
+      return { ...hq, path, size, replaced: true, oldBackup: backup, lowQuality: false };
+    } catch {
+      /* 恢复旧文件 */
+    }
+  }
+  try {
+    await rename(backup, path);
+  } catch {
+    /* ignore */
+  }
+  return { ...res, lowQuality: true, hfDb: ratio };
+}
+
+/** B 站优先，GD 音乐台兜底；返回第一个确认有人声歌词的版本（低音质自动复搜高音质）。 */
 export async function onlineFetch(s: ResolvedCover, parentCfg: any, query: string, source = ""): Promise<any> {
+  const res = await onlineFetchCore(s, parentCfg, query, source);
+  if (!res?.ok || !s.autoHqSource) return res;
+  try {
+    return await upgradeIfLowQuality(s, parentCfg, String(query ?? "").trim().replace(/^[《"'“]+|[》"'”]+$/g, ""), res);
+  } catch {
+    return res;
+  }
+}
+
+/** B 站优先，GD 音乐台兜底；返回第一个确认有人声歌词的版本。 */
+async function onlineFetchCore(s: ResolvedCover, parentCfg: any, query: string, source = ""): Promise<any> {
   const q = String(query ?? "").trim().replace(/^[《"'“]+|[》"'”]+$/g, "");
   if (!q) return { ok: false, reason: "没给歌名" };
   const src = String(source || s.downloadSource || "auto").toLowerCase();
@@ -1052,6 +1236,32 @@ export async function downloadCandidate(s: ResolvedCover, parentCfg: any, cand: 
 }
 
 // ── 音色 ────────────────────────────────────────────────
+
+/** 作品复用：输出目录里找文件名以 prefix 开头（同一首歌 + 同音色 + 同类型）的最近一个成品 WAV。 */
+async function findReusableCover(s: ResolvedCover, prefix: string): Promise<string | null> {
+  try {
+    const low = prefix.toLowerCase();
+    const rows: { p: string; m: number; size: number }[] = [];
+    for (const d of await readdir(s.outDir, { withFileTypes: true })) {
+      if (!d.isFile()) continue;
+      const nm = d.name.toLowerCase();
+      if (!nm.startsWith(low) || !nm.endsWith(".wav")) continue;
+      const p = join(s.outDir, d.name);
+      const st = await stat(p).catch(() => null);
+      if (!st || st.size < 1024) continue;
+      rows.push({ p, m: st.mtimeMs, size: st.size });
+    }
+    if (!rows.length) return null;
+    rows.sort((a, b) => b.m - a.m);
+    const hit = rows[0].p;
+    // 复用即续命：刷一下 mtime，自动清理（30 分钟内动过的不删）就不会马上把它扫掉。
+    const now = new Date();
+    await utimes(hit, now, now).catch(() => undefined);
+    return hit;
+  } catch {
+    return null;
+  }
+}
 
 export async function refNames(s: ResolvedCover): Promise<string[]> {
   try {
@@ -1203,6 +1413,10 @@ export class CoverService {
         preprocess: s.preprocess,
         breathRemix: s.breathRemix,
         fp16: s.fp16,
+        warmth: s.warmth,
+        warmthStrength: s.warmthStrength,
+        reuseExisting: s.reuseExisting,
+        autoHqSource: s.autoHqSource,
         audioSeparatorOk: audioSeparatorAvailable(s.python),
       },
       gsvUrl: s.gsvUrl,
@@ -1377,9 +1591,26 @@ export class CoverService {
       const remixOnly = normBool(args?.remix_only, false);
       const voiceStem = voice.label.replace(/[\\/:*?"<>|]+/g, "_");
       const safeSong = song.stem.replace(/[^\w\u4e00-\u9fff.-]+/g, "_").slice(0, 60);
+      const kindTag = `${chorus ? "_高潮" : clipSec ? "_片段" : ""}${remixOnly ? "_重混" : ""}`;
+      // 作品复用：同一首歌 + 同一音色 + 同类型（整首 / 片段 / 高潮 / 重混）之前唱过 → 直接复用输出目录里的成品。
+      if (s.reuseExisting && !remixOnly && !normBool(args?.force, false)) {
+        const reused = await findReusableCover(s, `${safeSong}_${voiceStem}${kindTag}_hub-`);
+        if (reused) {
+          this.log(`[voice-hub] 《${song.stem}》之前用 ${voice.label} 唱过，复用成品：${reused}`);
+          const sendPath = await this.compressForSend(s, parent, reused);
+          if (active.aborted) return cancelled;
+          this.hooks.onOutput?.(sendPath);
+          return `《${song.stem}》之前已经用 ${voice.label} 翻唱过（成品还在输出目录里），这次不重新唱。\n`
+            + "把下面这一行原样放进回复里，页面上会出现播放器：\n"
+            + `[[voice:${sendPath}]]\n`
+            + "回复用户时自然说一句这首之前唱过、把成品发过去就行；不要播报文件名、路径、大小、音色或用时，也不要再调用 cover_song 重唱。"
+            + "（用户明确说「重唱一遍」时，再调用 cover_song 并带 force:true。）";
+        }
+      }
       const suffix = randomBytes(8).toString("hex");
-      const outPath = join(s.outDir, `${safeSong}_${voiceStem}${chorus ? "_高潮" : clipSec ? "_片段" : ""}${remixOnly ? "_重混" : ""}_hub-${suffix}.wav`);
+      const outPath = join(s.outDir, `${safeSong}_${voiceStem}${kindTag}_hub-${suffix}.wav`);
       this.log(`[voice-hub] 开始翻唱 ${song.path} -> ${outPath} (${voice.label})`);
+      await pauseSoulEngine(parent, (m) => this.log(m));
       const started = Date.now();
       const run = await runProcess(s.python, [
         "-u", s.coverScript,
@@ -1401,6 +1632,7 @@ export class CoverService {
         ...(s.preprocess ? ["--preprocess"] : []),
         ...(s.breathRemix ? ["--breath-remix"] : []),
         ...(s.fp16 ? ["--fp16", "true"] : []),
+        ...(s.warmth ? ["--warmth", String(s.warmthStrength)] : []),
       ], {
         env: childEnv(s, parent),
         timeoutMs: s.waitMs,

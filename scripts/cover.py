@@ -87,6 +87,40 @@ def log(stage, msg):
     print('[%s] %s' % (stage, msg), flush=True)
 
 
+def avail_commit_gb():
+    """系统当前可用的提交内存（RAM + 页面文件余量），GB；拿不到就返回 None。"""
+    try:
+        if sys.platform.startswith('win'):
+            import ctypes
+            class _MS(ctypes.Structure):
+                _fields_ = [('dwLength', ctypes.c_ulong), ('dwMemoryLoad', ctypes.c_ulong),
+                            ('ullTotalPhys', ctypes.c_ulonglong), ('ullAvailPhys', ctypes.c_ulonglong),
+                            ('ullTotalPageFile', ctypes.c_ulonglong), ('ullAvailPageFile', ctypes.c_ulonglong),
+                            ('ullTotalVirtual', ctypes.c_ulonglong), ('ullAvailVirtual', ctypes.c_ulonglong),
+                            ('ullAvailExtendedVirtual', ctypes.c_ulonglong)]
+            st = _MS()
+            st.dwLength = ctypes.sizeof(_MS)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return None
+            return st.ullAvailPageFile / (1024.0 ** 3)
+        with open('/proc/meminfo', 'r') as fh:
+            for line in fh:
+                if line.startswith('MemAvailable:'):
+                    return int(line.split()[1]) / (1024.0 ** 2)
+    except Exception:
+        return None
+    return None
+
+
+def is_oom(text):
+    t = (text or '').lower()
+    return (('out of memory' in t) or ('outofmemoryerror' in t) or ('cuda_error_out_of_memory' in t)
+            or ('页面文件太小' in t) or ('os error 1455' in t) or ('paging file' in t))
+
+
+LOW_COMMIT_GB = 3.0
+
+
 def run(cmd, cwd=None, timeout=None, env=None):
     p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
@@ -606,6 +640,7 @@ def main():
     ap.add_argument('--preprocess', action='store_true', help='干声预处理：换声前依次去和声（丢弃和声，只留主唱）、去混响（未指定强度时用 0.35）、降噪 0.35')
     ap.add_argument('--breath-remix', action='store_true', help='气口局部回混：把换声后缺失的句间吸气，按未处理的原主唱轨局部补回（默认关）')
     ap.add_argument('--fp16', type=str2bool, default=False, help='低精度换声（fp16）：省显存、略快，但可能出哑音；默认关 = fp32')
+    ap.add_argument('--warmth', type=float, default=0.0, help='暖化/去尖锐强度 0~1.5（0 = 关）：换声后补一点中低频、压一点 1kHz 的硬感和高频毛刺')
     ap.add_argument('--chorus', action='store_true', help='只唱高潮：自动找副歌片段（响度较满 + 旋律重复），自动算起点和时长')
     ap.add_argument('--chorus-seconds', type=float, default=30.0, help='高潮片段取多少秒（默认 30）')
     args = ap.parse_args()
@@ -797,22 +832,44 @@ def main():
         # 3. Seed-VC 换音色
         vc_dir = os.path.join(work, 'vc')
         os.makedirs(vc_dir, exist_ok=True)
-        log('convert', 'Seed-VC 换音色（steps=%d, cfg=%.2f, pitch=%d, %s）…' % (args.steps, args.cfg_rate, args.pitch, 'fp16' if args.fp16 else 'fp32'))
+        use_fp16 = bool(args.fp16)
+        _avail = avail_commit_gb()
+        if not use_fp16 and _avail is not None and _avail < LOW_COMMIT_GB:
+            log('convert', '系统可用内存只剩 %.1f GB（低于 %.1f GB），先用 fp16 换声省内存' % (_avail, LOW_COMMIT_GB))
+            use_fp16 = True
+        log('convert', 'Seed-VC 换音色（steps=%d, cfg=%.2f, pitch=%d, %s）…' % (args.steps, args.cfg_rate, args.pitch, 'fp16' if use_fp16 else 'fp32'))
         t2 = time.time()
         env = dict(os.environ)
         env.update({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1',
-                    'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'})
-        code, so, se = run([SEEDVC_PY, SEEDVC_RUNNER,
-                            '--source', voc, '--target', ref, '--output', vc_dir,
-                            '--diffusion-steps', str(args.steps),
-                            '--length-adjust', '1.0',
-                            '--inference-cfg-rate', str(args.cfg_rate),
-                            '--f0-condition', 'True' if args.f0_condition else 'False',
-                            '--auto-f0-adjust', 'True' if args.auto_f0_adjust else 'False',
-                            '--semi-tone-shift', str(args.pitch), '--fp16', 'True' if args.fp16 else 'False'],
-                           cwd=SEEDVC_ROOT, timeout=3600, env=env)
+                    'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1',
+                    'PYTORCH_CUDA_ALLOC_CONF': 'expandable_segments:True'})
+
+        def _call_seedvc(fp16_on):
+            return run([SEEDVC_PY, SEEDVC_RUNNER,
+                        '--source', voc, '--target', ref, '--output', vc_dir,
+                        '--diffusion-steps', str(args.steps),
+                        '--length-adjust', '1.0',
+                        '--inference-cfg-rate', str(args.cfg_rate),
+                        '--f0-condition', 'True' if args.f0_condition else 'False',
+                        '--auto-f0-adjust', 'True' if args.auto_f0_adjust else 'False',
+                        '--semi-tone-shift', str(args.pitch), '--fp16', 'True' if fp16_on else 'False'],
+                       cwd=SEEDVC_ROOT, timeout=3600, env=env)
+
+        code, so, se = _call_seedvc(use_fp16)
+        if code != 0 and not use_fp16 and is_oom(se or so):
+            log('convert', '换声时内存不足（CUDA out of memory），改用 fp16 重试一次…')
+            use_fp16 = True
+            code, so, se = _call_seedvc(True)
+        if code != 0 and is_oom(se or so):
+            _a = avail_commit_gb()
+            raise RuntimeError('Seed-VC 换音色内存不足（CUDA out of memory，退出码 %d）。系统当前可用内存 %s。'
+                               '建议：关掉些占内存的软件再重试，或只唱片段；把「低精度换声（fp16）」勾上也能省内存。'
+                               % (code, ('%.1f GB' % _a) if _a is not None else '未知'))
         if code != 0:
             raise RuntimeError('Seed-VC 失败（退出码 %d）：%s' % (code, (se or so)[-600:]))
+        if use_fp16 and not args.fp16:
+            cacheable = False
+            log('convert', '（本次是 fp16 降级，不写干声缓存，免得混进 fp32 的缓存）')
         m = re.search(r'^Saved:\s*(.+\.wav)\s*$', so, re.M)
         if not m:
             raise RuntimeError('Seed-VC 没返回输出路径：' + so[-300:])
@@ -898,10 +955,23 @@ def main():
         ('%.1f' % acc_db) if acc_db is not None else '未知',
         ('%.1f' % target_db) if target_db is not None else '未知',
         offset_db, gain_db))
+    # 暖化/去尖锐：Seed-VC 换出来的干声偏薄偏亮（能量堆在 600~1200Hz，300~600Hz 的厚度少），听感尖、细、发硬。
+    # 混音前给换声人声补一点中低频、压一点 1k 附近的硬感和高频毛刺（EQ 后整段响度会略降，补回来保证相对响度不跑偏）。
+    warm = max(0.0, min(1.5, float(args.warmth)))
+    warm_eq = ''
+    if warm > 0:
+        warm_eq = ('equalizer=f=320:t=q:w=0.9:g=%.1f,'
+                   'equalizer=f=1000:t=q:w=1.1:g=%.1f,'
+                   'highshelf=f=6000:g=%.1f,'
+                   % (4.0 * warm, -2.0 * warm, -2.0 * warm))
+        warm_comp_db = 0.6 * warm
+        gain_db = max(-24.0, min(18.0, gain_db + warm_comp_db))
+        log('mix', '暖化/去尖锐：强度 %.2f（中低频 +%.1f dB @320Hz，1kHz %.1f dB，高频架 %.1f dB @6kHz；响度补偿 +%.1f dB）'
+            % (warm, 4.0 * warm, -2.0 * warm, -2.0 * warm, warm_comp_db))
     code, mo, me = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error',
                         '-i', vc_in, '-i', acc,
                         '-filter_complex',
-                        '[0:a]' + shift + 'aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,'
+                        '[0:a]' + shift + warm_eq + 'aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,'
                         'volume=%.2fdB[v];' % gain_db +
                         '[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a];'
                         '[v][a]amix=inputs=2:duration=longest:normalize=0[mix];'
