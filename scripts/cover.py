@@ -543,6 +543,58 @@ def breath_remix(vc_path, lead_path, align_ms, out_path, strength=0.35):
     return out_path, accepted, cand_count
 
 
+def add_vocal_space(src, dst, mix=0.25, seconds=1.3, predelay_ms=25.0):
+    """给人声加一点空间感（短混响）：合成一段带高频衰减的扩散尾巴，干湿按 mix（湿声 RMS / 干声 RMS）叠加。
+
+    Seed-VC 换出来的干声是贴耳、完全干的，伴奏却带着原曲的混响/空间，直接叠起来会像「贴在伴奏上面」。
+    这里补一层短混响（默认 1.3 秒、湿声约比干声低 12 dB）把人和伴奏粘在同一个空间里；湿声左右去相关，顺带补一点宽度。
+    mix<=0 时原样写出。
+    """
+    import numpy as np
+    import soundfile as sf
+    from scipy.signal import butter, fftconvolve, sosfilt
+    x, sr = sf.read(src, always_2d=True)
+    x = x.astype('float32')
+    if x.shape[1] == 1:
+        x = np.repeat(x, 2, axis=1)
+    else:
+        x = x[:, :2]
+    if not (mix and mix > 0) or seconds <= 0 or len(x) == 0:
+        sf.write(dst, x, sr, subtype='FLOAT')
+        return
+    seconds = max(0.2, min(4.0, float(seconds)))
+    n = int(sr * seconds)
+    rng = np.random.default_rng(20261227)
+    t = np.arange(n, dtype='float64') / float(sr)
+    env = np.exp(-6.9078 * t / seconds) * (1.0 - np.exp(-t / 0.015))  # 60 dB 衰减；起头淡入，避免咔哒
+    sos_hp = butter(2, 220.0, btype='highpass', fs=sr, output='sos')
+    sos_lp = butter(2, 5200.0, btype='lowpass', fs=sr, output='sos')
+    pre = int(sr * max(0.0, min(80.0, float(predelay_ms))) / 1000.0)
+    irs = []
+    for ch in range(2):
+        noise = rng.standard_normal(n).astype('float32')
+        tail = sosfilt(sos_lp, sosfilt(sos_hp, noise)) * env.astype('float32')
+        ir = np.concatenate([np.zeros(pre, dtype='float32'), tail])
+        # 早反射：前几十毫秒几条稀疏的散射，让尾巴不只是一团噪声
+        early = np.zeros_like(ir)
+        for k in range(6):
+            pos = pre + int(sr * (0.008 + 0.011 * k + 0.004 * ch))
+            if pos < len(early) - 1:
+                early[pos] += float(rng.standard_normal()) * (0.55 ** k)
+        ir = ir + 0.25 * early
+        irs.append((ir / (float(np.sqrt(np.sum(ir.astype('float64') ** 2))) + 1e-9)).astype('float32'))
+    mono = x.mean(axis=1).astype('float32')
+    wet = np.stack([fftconvolve(mono, irs[0])[:len(x)], fftconvolve(mono, irs[1])[:len(x)]], axis=1).astype('float32')
+    dry_rms = float(np.sqrt(np.mean(x.astype('float64') ** 2))) + 1e-12
+    wet_rms = float(np.sqrt(np.mean(wet.astype('float64') ** 2))) + 1e-12
+    g = float(mix) * dry_rms / wet_rms
+    y = (x + wet * np.float32(g)).astype('float32')
+    peak = float(np.max(np.abs(y))) if y.size else 0.0
+    if peak > 0.98:
+        y *= 0.98 / peak
+    sf.write(dst, y, sr, subtype='FLOAT')
+
+
 
 def split_backing(voc, work, model='UVR_MDXNET_KARA_2.onnx'):
     try:
@@ -622,8 +674,8 @@ def main():
     ap.add_argument('--steps', type=int, default=50)
     ap.add_argument('--cfg-rate', type=float, default=0.7)
     ap.add_argument('--pitch', type=int, default=0, help='变调半音数，默认 0；有伴奏时人声和伴奏（含保留的和声）会一起等量移调，保持时长')
-    ap.add_argument('--vocal-offset-db', type=float, default=-2.0,
-                    help='人声相对伴奏的响度差（LUFS）：默认 -2，即人声只比伴奏低 2 LU（人声清楚靠前）；范围 -12~0，越接近 0 人声越大')
+    ap.add_argument('--vocal-offset-db', type=float, default=0.0,
+                    help='人声在「原曲人声/伴奏平衡」基础上的微调（LU）：0 = 沿用原曲平衡，正数人声更靠前，负数更靠后；范围 -12~6')
     ap.add_argument('--work-dir', default=None)
     ap.add_argument('--keep-work', action='store_true')
     ap.add_argument('--start', type=float, default=0.0, help='片段起点（秒），0 = 从头')
@@ -640,7 +692,9 @@ def main():
     ap.add_argument('--preprocess', action='store_true', help='干声预处理：换声前依次去和声（丢弃和声，只留主唱）、去混响（未指定强度时用 0.35）、降噪 0.35')
     ap.add_argument('--breath-remix', action='store_true', help='气口局部回混：把换声后缺失的句间吸气，按未处理的原主唱轨局部补回（默认关）')
     ap.add_argument('--fp16', type=str2bool, default=False, help='低精度换声（fp16）：省显存、略快，但可能出哑音；默认关 = fp32')
-    ap.add_argument('--warmth', type=float, default=0.0, help='暖化/去尖锐强度 0~1.5（0 = 关）：换声后补一点中低频、压一点 1kHz 的硬感和高频毛刺')
+    ap.add_argument('--warmth', type=float, default=0.0, help='暖化/去尖锐强度 0~1.5（0 = 关）：换声后补回中低频体、压 1kHz 硬感 / 2.8kHz 刺 / 高频毛刺')
+    ap.add_argument('--reverb-mix', type=float, default=0.25, help='人声空间感：混响湿声 RMS / 干声 RMS（0 = 关，默认 0.25 ≈ 湿声 -12 dB）：把干声揉进伴奏的空间里')
+    ap.add_argument('--reverb-seconds', type=float, default=1.3, help='混响衰减时长（秒，0.2~4，默认 1.3）')
     ap.add_argument('--chorus', action='store_true', help='只唱高潮：自动找副歌片段（响度较满 + 旋律重复），自动算起点和时长')
     ap.add_argument('--chorus-seconds', type=float, default=30.0, help='高潮片段取多少秒（默认 30）')
     args = ap.parse_args()
@@ -907,7 +961,8 @@ def main():
         except Exception as exc:
             log('cache', '干声缓存未写（不影响成品）：%s' % exc)
 
-    # 4. 混回伴奏（以伴奏响度为准，人声落在 acc + vocal_offset_db：默认 -2 LU，人声靠前不被伴奏埋）
+    # 4. 混回伴奏：先把换声干声做成「能贴进伴奏」的人声（对齐 → 暖化 EQ → 短混响空间），
+    #    再按原曲里人声和伴奏的平衡定音量，最后和伴奏叠在一起、压限收尾。
     log('mix', '把新的人声混回伴奏…')
     t3 = time.time()
     # 时间对齐：换声后的人声相对原唱有没有偏移（正数 = 换声的晚了，要往前裁）
@@ -934,49 +989,80 @@ def main():
                 log('mix', '气口回混：没有可信的吸气段（候选 %d 段），按原样混' % n_cand)
         else:
             log('mix', '气口回混：没有未处理的原主唱轨（旧缓存或缺轨），跳过')
-    shift = ''
+
+    # 4.1 人声链：对齐 → 暖化/去尖锐 EQ
+    warm = max(0.0, min(1.5, float(args.warmth)))
+    chain = []
     if vc_in == vc_wav:
         if align_ms > 0:
-            shift = 'adelay=%d:all=1,' % align_ms
+            chain.append('adelay=%d:all=1' % align_ms)
         elif align_ms < 0:
-            shift = 'atrim=start=%.3f,asetpts=PTS-STARTPTS,' % (-align_ms / 1000.0)
-    # 用带门限的积分响度（LUFS）对齐：人声落在 acc + offset_db
+            chain.append('atrim=start=%.3f,asetpts=PTS-STARTPTS' % (-align_ms / 1000.0))
+    chain.append('aresample=44100')
+    chain.append('aformat=sample_fmts=fltp:channel_layouts=stereo')
+    if warm > 0:
+        # Seed-VC 换出来的干声偏薄偏亮（能量堆在 600~2500Hz，300Hz 以下的厚度少）：
+        # 低架补一点中低频体（220Hz 以下 +3dB），压 1kHz 附近的硬感、2.8kHz 的刺和 6kHz 以上的毛刺。
+        chain.extend([
+            'highpass=f=80',
+            'lowshelf=f=220:g=%.2f' % (3.0 * warm),
+            'equalizer=f=1050:t=q:w=1.0:g=%.2f' % (-2.0 * warm),
+            'equalizer=f=2800:t=q:w=1.0:g=%.2f' % (-2.5 * warm),
+            'highshelf=f=6000:g=%.2f' % (-2.0 * warm),
+        ])
+    vc_eq = os.path.join(work, 'vc_eq.wav')
+    code, mo, me = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error', '-i', vc_in,
+                        '-af', ','.join(chain), '-ar', '44100', '-ac', '2', '-c:a', 'pcm_f32le', vc_eq], timeout=1800)
+    if code != 0 or not os.path.isfile(vc_eq):
+        raise RuntimeError('ffmpeg 人声处理失败：' + (me or mo)[-400:])
+    if warm > 0:
+        log('mix', '暖化/去尖锐：强度 %.2f（中低频体 +%.1f dB @220Hz 低架，1.05kHz %.1f dB，2.8kHz %.1f dB，高频架 %.1f dB @6kHz）'
+            % (warm, 3.0 * warm, -2.0 * warm, -2.5 * warm, -2.0 * warm))
+
+    # 4.2 空间感：Seed-VC 的干声是贴耳、完全干的，伴奏却带着原曲的混响；直接叠会像飘在伴奏上面。
+    #     补一层短混响（湿声按比例垫在干声下面），把人和伴奏揉进同一个空间里。
+    vc_proc = vc_eq
+    rv_mix = max(0.0, min(1.0, float(args.reverb_mix)))
+    if rv_mix > 0:
+        vc_rv = os.path.join(work, 'vc_space.wav')
+        try:
+            add_vocal_space(vc_eq, vc_rv, mix=rv_mix, seconds=float(args.reverb_seconds))
+            vc_proc = vc_rv
+            log('mix', '空间感：混响 %.2f 秒，湿声比干声低 %.1f dB（mix=%.2f）'
+                % (float(args.reverb_seconds), -20.0 * math.log10(max(1e-6, rv_mix)), rv_mix))
+        except Exception as exc:
+            log('mix', '混响处理失败，按干声继续：%s' % exc)
+
+    # 4.3 音量：以原曲里人声相对伴奏的平衡为基准（原唱比伴奏低/高多少，新的人声就跟着），再叠加 vocal_offset_db 微调。
+    #     原曲人声特别小/特别大时把基准夹在 [-6, +4] LU 里，免得整首只剩伴奏或人声压过伴奏。
     voc_db = loudness_lufs(voc) if voc else None
-    vc_db = loudness_lufs(vc_in)
+    vc_db = loudness_lufs(vc_proc)
     acc_db = loudness_lufs(acc)
     offset_db = max(-12.0, min(6.0, float(args.vocal_offset_db)))
-    gain_db = 0.0
+    ref_bal = None
+    if voc_db is not None and acc_db is not None:
+        ref_bal = voc_db - acc_db
     target_db = None
     if vc_db is not None:
         if acc_db is not None:
-            target_db = acc_db + offset_db
+            base_bal = max(-6.0, min(4.0, ref_bal)) if ref_bal is not None else 0.0
+            target_db = acc_db + base_bal + offset_db
         elif voc_db is not None:
             target_db = voc_db + 0.5
-        if target_db is not None:
-            gain_db = max(-24.0, min(18.0, target_db - vc_db))
-    log('mix', '人声响度(LUFS)：原唱 %s，换声后 %s，伴奏 %s → 人声目标 %s（相对伴奏 %+.1f dB）→ 补偿 %+.1f dB' % (
+    gain_db = 0.0
+    if vc_db is not None and target_db is not None:
+        gain_db = max(-24.0, min(18.0, target_db - vc_db))
+    log('mix', '人声响度(LUFS)：原唱 %s，伴奏 %s%s，换声并处理后 %s → 目标 %s（%s %+.1f dB）→ 补偿 %+.1f dB' % (
         ('%.1f' % voc_db) if voc_db is not None else '未知',
-        ('%.1f' % vc_db) if vc_db is not None else '未知',
         ('%.1f' % acc_db) if acc_db is not None else '未知',
+        ('（原曲人声相对伴奏 %+.1f，取 %+.1f）' % (ref_bal, max(-6.0, min(4.0, ref_bal)))) if ref_bal is not None else '',
+        ('%.1f' % vc_db) if vc_db is not None else '未知',
         ('%.1f' % target_db) if target_db is not None else '未知',
-        offset_db, gain_db))
-    # 暖化/去尖锐：Seed-VC 换出来的干声偏薄偏亮（能量堆在 600~1200Hz，300~600Hz 的厚度少），听感尖、细、发硬。
-    # 混音前给换声人声补一点中低频、压一点 1k 附近的硬感和高频毛刺（EQ 后整段响度会略降，补回来保证相对响度不跑偏）。
-    warm = max(0.0, min(1.5, float(args.warmth)))
-    warm_eq = ''
-    if warm > 0:
-        warm_eq = ('equalizer=f=320:t=q:w=0.9:g=%.1f,'
-                   'equalizer=f=1000:t=q:w=1.1:g=%.1f,'
-                   'highshelf=f=6000:g=%.1f,'
-                   % (4.0 * warm, -2.0 * warm, -2.0 * warm))
-        warm_comp_db = 0.6 * warm
-        gain_db = max(-24.0, min(18.0, gain_db + warm_comp_db))
-        log('mix', '暖化/去尖锐：强度 %.2f（中低频 +%.1f dB @320Hz，1kHz %.1f dB，高频架 %.1f dB @6kHz；响度补偿 +%.1f dB）'
-            % (warm, 4.0 * warm, -2.0 * warm, -2.0 * warm, warm_comp_db))
+        '原曲平衡微调' if ref_bal is not None else '相对伴奏', offset_db, gain_db))
     code, mo, me = run([FFMPEG, '-y', '-hide_banner', '-loglevel', 'error',
-                        '-i', vc_in, '-i', acc,
+                        '-i', vc_proc, '-i', acc,
                         '-filter_complex',
-                        '[0:a]' + shift + warm_eq + 'aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,'
+                        '[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,'
                         'volume=%.2fdB[v];' % gain_db +
                         '[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a];'
                         '[v][a]amix=inputs=2:duration=longest:normalize=0[mix];'

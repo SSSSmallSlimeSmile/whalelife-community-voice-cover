@@ -27,9 +27,10 @@ import { CoverService, resolveCover } from "./cover.ts";
 import { deviceInfo, engineSnapshot, getLastSwitch, isReady, spawnEngineDirect, switchDevice } from "./device.ts";
 import type { EngineStart } from "./device.ts";
 import { renderSettingsHtml } from "./ui.ts";
+import { COVER_GUIDE, COVER_GUIDE_KEY } from "./guide.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.18";
+const VERSION = "0.3.24";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {
@@ -481,15 +482,94 @@ export function apply(ctx: Context): void {
     })();
   };
 
+  // ── 翻唱回执（「收到，翻唱《歌名》。」）与翻唱使用设定自动载入 ─────────
+  /** 清理歌名：去掉书名号/引号/换行，回执里只留一行短文本。 */
+  const ackSongTitle = (song: string): string =>
+    String(song ?? "").replace(/[《》「」『』【】"'“”‘’\r\n\t]/g, "").replace(/\s+/g, " ").trim().slice(0, 40);
+
+  /**
+   * 发起翻唱前先替模型在当前渠道回一句「收到，翻唱《歌名》。」，然后才开始唱。
+   * QQ 群走 qq.sendGroupText，QQ 私聊走 qq.sendText（该服务只收 input，options 会被忽略）；网页等其他渠道不回。
+   * 尽力而为：发不出去只记日志，不挡翻唱。
+   */
+  const sendCoverAck = async (session: any, song: string): Promise<void> => {
+    try {
+      // 开关：cover.ack（默认关，页面「翻唱」里勾）；读不到配置就按关处理，不误发。
+      try {
+        if (!resolveCover(await readOwn(ctx), readParentConfig()).ack) return;
+      } catch {
+        return;
+      }
+      const title = ackSongTitle(song);
+      if (!title) return;
+      const peer = String(session?.peer ?? "").trim();
+      if (!peer.startsWith("group:") && !peer.startsWith("direct:")) return;
+      let qq: any = null;
+      try {
+        qq = (ctx as any).get?.("qq", false);
+      } catch {
+        qq = null;
+      }
+      if (!qq) return;
+      const text = `收到，翻唱《${title}》。`;
+      const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const signal = ctx.signal ? AbortSignal.any([ctx.signal, AbortSignal.timeout(6000)]) : AbortSignal.timeout(6000);
+      const outcome = (receipt: any) => (receipt?.confirmed || receipt?.status === "sent" ? "已确认" : "未确认：" + (receipt?.status || "unknown"));
+      if (peer.startsWith("group:")) {
+        const groupId = peer.slice("group:".length);
+        if (!/^\d{5,20}$/.test(groupId) || typeof qq.sendGroupText !== "function") return;
+        const receipt = await qq.sendGroupText({ groupId, text, actionId: `voice-hub-ack-${nonce}` }, { signal });
+        ctx.logger?.info?.(`[voice-hub] 翻唱回执已发群 ${groupId}：${text}（${outcome(receipt)}）`);
+        return;
+      }
+      const userId = peer.slice("direct:".length);
+      if (!/^\d{5,20}$/.test(userId) || typeof qq.sendText !== "function") return;
+      const receipt = await qq.sendText(
+        { userId, text, messageId: `ack:voice-hub-${nonce}` },
+        { ...(session?.id ? { sessionId: String(session.id) } : {}), signal, acknowledgement: true }
+      );
+      ctx.logger?.info?.(`[voice-hub] 翻唱回执已发私聊 ${userId}：${text}（${outcome(receipt)}）`);
+    } catch (error: any) {
+      ctx.logger?.warn?.(`[voice-hub] 翻唱回执发送失败（不影响翻唱）：${msgOf(error)}`);
+    }
+  };
+
+  /** 把翻唱使用设定写进当前会话背景：换模型/换人格也自动带着这些约定。尽力而为，失败不挡工具。 */
+  const rememberCoverGuide = (session: any): void => {
+    try {
+      if (!session || session.transientContext === true || session.contextScope) return;
+      const sessionId = typeof session.id === "string" ? session.id.trim() : "";
+      const persona = typeof session.personaId === "string" ? session.personaId.trim() : "";
+      const sessions = (ctx as any).sessions;
+      if (!sessionId || !persona || typeof sessions?.appendContext !== "function") return;
+      void Promise.resolve(
+        sessions.appendContext({ sessionId, persona, key: COVER_GUIDE_KEY, parts: [COVER_GUIDE], author: "plugin" })
+      ).catch(() => {
+        /* 会话背景写不进去（临时会话等）不影响这次调用 */
+      });
+    } catch {
+      /* ignore */
+    }
+  };
+
+  /** 工具结果统一附上翻唱使用设定（结果里已经带过就不重复贴）。 */
+  const withCoverGuide = (text: string): string => {
+    const body = String(text ?? "");
+    if (!body || body.includes(COVER_GUIDE)) return body;
+    return body + "\n\n" + COVER_GUIDE;
+  };
+
   /** 工具路径（cover_song）也记一条任务，这样页面能看进度、能点中止。 */
-  const runToolJob = async (args: any, signal?: AbortSignal): Promise<string> => {
+  const runToolJob = async (args: any, session?: any): Promise<string> => {
     if (cover.busy || (job && job.status === "running")) return "正在唱上一首，等它唱完再来（一次只能翻唱一首）。";
     const song = String(args?.song ?? "").trim();
     if (!song) return "要唱哪首歌？请告诉歌名（可以先调 cover_list_songs 看看曲库里有什么）。";
+    rememberCoverGuide(session);
+    await sendCoverAck(session, song);
     const current = makeJob(song);
     args = { ...args, song };
     try {
-      const out = await cover.coverSong(args, signal);
+      const out = await cover.coverSong(args, session?.signal);
       finishJob(current, out);
       recordJob(current, args);
       pumpQueue();
@@ -524,6 +604,19 @@ export function apply(ctx: Context): void {
     log: (message: string) => {
       ctx.logger?.info?.(message);
       pushJobLog(message);
+    },
+    // 翻唱收尾时如果嗓子引擎离线（闲置自动停 / 翻唱前让出显存停掉），把它唤醒；队列里还有下一首就先不拉，等最后一首唱完再唤醒。
+    wakeEngine: async () => {
+      try {
+        if (stopping || ctx.signal?.aborted) return { ok: true, already: true };
+        if (coverQueue.length || (cover as any)?.busy) return { ok: true, already: true };
+        if (await engineHealthy()) return { ok: true, already: true };
+        ctx.logger?.info?.("[voice-hub] 翻唱结束，嗓子引擎离线，正在唤醒…");
+        const r = await ensureEngine();
+        return r.ok ? { ok: true } : { ok: false, reason: r.reason || "嗓子引擎没拉起来" };
+      } catch (error: any) {
+        return { ok: false, reason: msgOf(error) };
+      }
     },
   });
 
@@ -905,7 +998,7 @@ export function apply(ctx: Context): void {
     }
   });
 
-  // 在线找歌设置：body { download_source, auto_download, download_dir }
+  // 在线找歌与文件夹设置：body { download_source, auto_download, download_dir, out_dir, ... }
   ctx.web.api(`${BASE}/api/library/settings`, async (req: any, res: any) => {
     try {
       const body = await readJsonBody(req);
@@ -919,6 +1012,7 @@ export function apply(ctx: Context): void {
       }
       if ("auto_download" in body) patch.auto_download = normBool(body.auto_download, own.cover.auto_download);
       if (body && "download_dir" in body) patch.download_dir = String(body.download_dir || "").trim();
+      if (body && "out_dir" in body) patch.out_dir = String(body.out_dir || "").trim();
       if ("auto_hq_source" in body) patch.auto_hq_source = normBool(body.auto_hq_source, own.cover.auto_hq_source);
       // 自动清理的上限（曲库页「自动清理」）：成品最多几个、合计多少 MB、干声缓存最多几个
       const numField = (key: string, lo: number, hi: number, label: string) => {
@@ -934,7 +1028,7 @@ export function apply(ctx: Context): void {
       if (kof !== undefined) patch.keep_out_files = kof;
       if (kom !== undefined) patch.keep_out_mb = kom;
       if (kcd !== undefined) patch.keep_cache_dirs = kcd;
-      if (!Object.keys(patch).length && body?.prune !== true) throw bad("没有要保存的项（download_source / auto_download / auto_hq_source / download_dir / keep_out_files / keep_out_mb / keep_cache_dirs，或 prune）");
+      if (!Object.keys(patch).length && body?.prune !== true) throw bad("没有要保存的项（download_source / auto_download / auto_hq_source / download_dir / out_dir / keep_out_files / keep_out_mb / keep_cache_dirs，或 prune）");
       if (Object.keys(patch).length) {
         own.cover = normalizeCover({ ...own.cover, ...patch }, own.cover);
         await writeOwn(ctx, own);
@@ -1133,7 +1227,10 @@ export function apply(ctx: Context): void {
       },
     },
     danger: "safe",
-    run: safe(async (args: any) => cover.listSongs(args)),
+    run: safe(async (args: any, session: any) => {
+      rememberCoverGuide(session);
+      return withCoverGuide(String(await cover.listSongs(args)));
+    }),
   });
 
   ctx.tools.register({
@@ -1141,7 +1238,10 @@ export function apply(ctx: Context): void {
     description: "列出「翻唱」可用的音色：嗓子里的音色（基础音色 furina、sandrone 和情绪音色 furina@慵懒 这种）以及 refs 目录里的 WAV。",
     schema: { type: "object", properties: {} },
     danger: "safe",
-    run: safe(async () => cover.voicesText()),
+    run: safe(async (_args: any, session: any) => {
+      rememberCoverGuide(session);
+      return withCoverGuide(String(await cover.voicesText()));
+    }),
   });
 
   ctx.tools.register({
@@ -1169,7 +1269,7 @@ export function apply(ctx: Context): void {
       required: ["song"],
     },
     danger: "ask",
-    run: safe((args: any, session: any) => runToolJob(args, session?.signal)),
+    run: safe((args: any, session: any) => runToolJob(args, session).then(withCoverGuide)),
   });
 
   ctx.tools.register({
@@ -1188,7 +1288,10 @@ export function apply(ctx: Context): void {
       required: ["song"],
     },
     danger: "ask",
-    run: safe(async (args: any) => cover.download(args)),
+    run: safe(async (args: any, session: any) => {
+      rememberCoverGuide(session);
+      return withCoverGuide(String(await cover.download(args)));
+    }),
   });
 
   // ── 生命周期 ──────────────────────────────────────────────
