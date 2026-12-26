@@ -14,6 +14,7 @@ import {
   readParentConfig, coverSteps, normBool,
 } from "./config.ts";
 import type { CoverConfig, OwnConfig } from "./config.ts";
+import { confirmOwnEngine } from "./device.ts";
 
 const AUDIO_EXTS = new Set([".mp3", ".wav", ".flac", ".m4a", ".ogg", ".wma", ".aac", ".opus", ".ape"]);
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -399,7 +400,12 @@ export async function pauseSoulEngine(parentCfg: any, log?: (msg: string) => voi
     const h: any = await fetch(`${ep.base}/health`, { signal: AbortSignal.timeout(1500) })
       .then((r) => (r.ok ? r.json() : null)).catch(() => null);
     if (!h || typeof h !== "object" || (h.engine === undefined && h.ok === undefined)) return false;
-    log?.("[vram] 翻唱前先请嗓子引擎让出显存（gsv 常驻约占 4 GB，Seed-VC 换整首要大块显存）…");
+    const own = await confirmOwnEngine(parentCfg);
+    if (!own.ok) {
+      log?.(`[vram] 没请嗓子引擎让出显存：${own.message}（不是本实例的引擎就不停它，继续翻唱）`);
+      return false;
+    }
+    log?.(`[vram] 翻唱前先请嗓子引擎让出显存（gsv 常驻约占 4 GB，Seed-VC 换整首要大块显存）…（${own.message}）`);
     const ctlOk = await fetch(`${ep.base}/control?command=exit`, { signal: AbortSignal.timeout(3000) })
       .then((r) => r.ok).catch(() => false);
     if (!ctlOk) {

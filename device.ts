@@ -371,6 +371,28 @@ async function killPidTree(pid: number, info: ProcInfo, recheck: () => Promise<v
   stop(pid, String(info.started));
 }
 
+/** 翻唱前请嗓子让出显存之前用：确认监听在嗓子端口上的进程确实属于本实例（与切设备同一套归属证据）。
+ *  确认不了（端口上没有/有多个监听者、读不到进程信息、不匹配本实例的启动记录或设备状态）返回 ok:false，调用方不应再请它退出。 */
+export async function confirmOwnEngine(parentCfg: any): Promise<{ ok: boolean; pid?: number; message: string }> {
+  const ep = gsvEndpoint(parentCfg);
+  const bindHost = parentCfg?.gsv?.host || ep.host;
+  try {
+    const pids = await listeningPids(bindHost, ep.port);
+    if (pids.length !== 1)
+      return { ok: false, message: pids.length ? `端口 ${ep.port} 有多个监听进程（PID ${pids.join("、")}），无法确认归属` : `端口 ${ep.port} 查不到监听进程，无法确认归属` };
+    const pid = pids[0];
+    const info = await procInfo(pid);
+    if (!info) return { ok: false, message: `读不到 PID ${pid} 的进程信息或启动时间，无法确认归属` };
+    if (!isOwnEngineProcess(info, parentCfg, ep.port, readDeviceState(), pid))
+      return { ok: false, message: `无法确认 PID ${pid} 属于本实例（没有本实例的启动记录或设备状态）` };
+    const again = await listeningPids(bindHost, ep.port);
+    if (again.length !== 1 || again[0] !== pid) return { ok: false, message: `端口 ${ep.port} 的监听进程在核对期间变化了` };
+    return { ok: true, pid, message: `已确认 PID ${pid} 是本实例的嗓子引擎` };
+  } catch (error: any) {
+    return { ok: false, message: `核对引擎归属失败：${error?.message ?? error}` };
+  }
+}
+
 /** 只停能够确认属于本实例的引擎：端口上查到的 PID 必须先确认归属；确认不了就保留进程并提示。 */
 async function killEngine(host: string, port: number, parentCfg: any): Promise<{ ok: boolean; message: string }> {
   const up = await tcpOpen(host, port, 600);
