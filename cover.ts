@@ -615,7 +615,11 @@ export function findSong(query: string, rows: SongRow[]): { song: SongRow | null
   if (!q) return { song: null, cands: rows };
   const ql = q.toLowerCase();
   const exact = rows.filter((r) => r.name.toLowerCase() === ql || r.stem.toLowerCase() === ql || r.path.toLowerCase() === ql);
-  if (exact.length) return { song: pickBestVersion(exact), cands: exact };
+  if (exact.length) {
+    // 精准命中的版本没歌词时，还要能继续找同名带后缀的版本（例如之前下载的「歌名_ab12cd34.mp3」）。
+    const loose = rows.filter((r) => !exact.includes(r) && (r.stem.toLowerCase().includes(ql) || r.name.toLowerCase().includes(ql)));
+    return { song: pickBestVersion(exact), cands: [...exact, ...loose].slice(0, 15) };
+  }
   const part = rows.filter((r) => r.stem.toLowerCase().includes(ql) || r.name.toLowerCase().includes(ql));
   if (part.length === 1) return { song: part[0], cands: part };
   if (part.length) return { song: null, cands: part.slice(0, 15) };
@@ -859,17 +863,38 @@ function destPath(s: ResolvedCover, query: string): string {
   return existsSync(base + ".mp3") ? base + "_" + randomBytes(4).toString("hex") + ".mp3" : base + ".mp3";
 }
 
-async function findExistingDownload(s: ResolvedCover, query: string): Promise<string | null> {
+async function findExistingDownloads(s: ResolvedCover, query: string): Promise<string[]> {
   const base = safeName(query);
-  for (const ext of [".mp3", ".m4a", ".wav", ".flac", ".ogg"]) {
-    const p = join(s.downloadDir, base + ext);
+  const exts = [".mp3", ".m4a", ".wav", ".flac", ".ogg"];
+  const out: string[] = [];
+  const add = async (p: string) => {
     try {
-      if ((await stat(p)).size > 50 * 1024) return p;
+      if ((await stat(p)).size > 50 * 1024 && !out.includes(p)) out.push(p);
     } catch {
-      /* 继续找 */
+      /* 不存在或读不到 */
     }
+  };
+  for (const ext of exts) await add(join(s.downloadDir, base + ext));
+  try {
+    // 之前下载时同名文件已存在会存成「歌名_<8位hex>.mp3」，这些也是下载缓存，不能每次重新下载。
+    const lowPrefix = (base + "_").toLowerCase();
+    const found: { p: string; m: number }[] = [];
+    for (const n of await readdir(s.downloadDir)) {
+      if (!n.toLowerCase().startsWith(lowPrefix) || !exts.includes(extname(n).toLowerCase())) continue;
+      if (!/_[0-9a-f]{8}\.[a-z0-9]+$/i.test(n)) continue;
+      try {
+        const st = await stat(join(s.downloadDir, n));
+        found.push({ p: join(s.downloadDir, n), m: st.mtimeMs });
+      } catch {
+        /* ignore */
+      }
+    }
+    found.sort((a, b) => b.m - a.m);
+    for (const it of found) await add(it.p);
+  } catch {
+    /* 目录读不到就当没有 */
   }
-  return null;
+  return out;
 }
 
 async function downloadUrl(url: string, dest: string, signal?: AbortSignal): Promise<void> {
@@ -1140,8 +1165,7 @@ async function onlineFetchCore(s: ResolvedCover, parentCfg: any, query: string, 
   const q = String(query ?? "").trim().replace(/^[《"'“]+|[》"'”]+$/g, "");
   if (!q) return { ok: false, reason: "没给歌名" };
   const src = String(source || s.downloadSource || "auto").toLowerCase();
-  const existing = await findExistingDownload(s, q);
-  if (existing) {
+  for (const existing of await findExistingDownloads(s, q)) {
     if ((await checkHasLyrics(s, parentCfg, existing)) !== false) {
       return {
         ok: true, path: existing, title: q, artist: "", source: "已存在",
@@ -1256,8 +1280,9 @@ export async function downloadCandidate(s: ResolvedCover, parentCfg: any, cand: 
 
 // ── 音色 ────────────────────────────────────────────────
 
-/** 作品复用：输出目录里找文件名以 prefix 开头（同一首歌 + 同音色 + 同类型）的最近一个成品 WAV。 */
-async function findReusableCover(s: ResolvedCover, prefix: string): Promise<string | null> {
+/** 作品复用：输出目录里找文件名以 prefix 开头（同一首歌 + 同音色 + 同类型）的最近一个成品 WAV。
+ *  minMtimeMs：源音频文件的修改时间；早于它生成的成品是拿旧源唱的（例如换掉的没歌词版本），不复用。 */
+async function findReusableCover(s: ResolvedCover, prefix: string, minMtimeMs = 0): Promise<string | null> {
   try {
     const low = prefix.toLowerCase();
     const rows: { p: string; m: number; size: number }[] = [];
@@ -1268,6 +1293,7 @@ async function findReusableCover(s: ResolvedCover, prefix: string): Promise<stri
       const p = join(s.outDir, d.name);
       const st = await stat(p).catch(() => null);
       if (!st || st.size < 1024) continue;
+      if (minMtimeMs && st.mtimeMs + 2000 < minMtimeMs) continue;
       rows.push({ p, m: st.mtimeMs, size: st.size });
     }
     if (!rows.length) return null;
@@ -1507,7 +1533,7 @@ export class CoverService {
   }
 
   /** 本地优先；本地只有纯音乐/伴奏或没有时，联网找带人声歌词的版本。
-   *  返回的 switched=true 表示原本匹配到的本地文件没歌词、已换用别的版本（此时不复用旧的翻唱成品）。 */
+   *  返回的 switched=true 表示原本匹配到的本地文件没歌词、已换用别的版本（见 note）。 */
   async resolveCoverSong(s: ResolvedCover, parent: any, songQ: string): Promise<{ song: SongRow | null; err: string; note?: string; switched?: boolean }> {
     const rows = await scanSongs(s);
     const { song, cands } = findSong(songQ, rows);
@@ -1547,7 +1573,6 @@ export class CoverService {
         const note = switched
           ? `《${song!.stem}》本地版本没检出人声歌词，继续从网上找了有歌词的版本《${online.title || songQ}》（${online.source || "在线"}）。`
           : undefined;
-        if (switched) this.log(`[voice-hub] 《${song!.stem}》本地版本没歌词，继续找到有歌词的版本：${online.source || "online"} ${online.path}`);
         return { song: asSong(online, songQ), err: "", switched, note };
       }
       reason = online.reason;
@@ -1609,7 +1634,7 @@ export class CoverService {
       if (!existsSync(s.coverScript)) return `找不到翻唱脚本：${s.coverScript}`;
       await ensureCoverDirs(s);
       if (active.aborted) return cancelled;
-      const { song, err, note, switched } = await this.resolveCoverSong(s, parent, songQ);
+      const { song, err, note } = await this.resolveCoverSong(s, parent, songQ);
       if (active.aborted) return cancelled;
       if (!song) return err;
       if (note) this.log("[voice-hub] " + note);
@@ -1630,9 +1655,10 @@ export class CoverService {
       const pitchTag = pitch ? (pitch > 0 ? `_升${pitch}` : `_降${Math.abs(pitch)}`) : "";
       const kindTag = `${rangeTag}${remixOnly ? "_重混" : ""}${pitchTag}`;
       // 作品复用：同一首歌 + 同一音色 + 同类型（整首 / 片段 / 高潮 / 重混）之前唱过 → 直接复用输出目录里的成品。
-      // 若刚才是因为本地版本没歌词才换到有声版本（switched），旧成品很可能就是拿没歌词的文件唱的，不能复用。
-      if (s.reuseExisting && !remixOnly && !switched && !normBool(args?.force, false)) {
-        const reused = await findReusableCover(s, `${safeSong}_${voiceStem}${kindTag}_hub-`);
+      // 若复用到的成品比源音频还旧，说明它是拿换掉前的旧源唱的（例如本地没歌词版本），不能复用。
+      if (s.reuseExisting && !remixOnly && !normBool(args?.force, false)) {
+        const srcM = (await stat(song.path).catch(() => null))?.mtimeMs || 0;
+        const reused = await findReusableCover(s, `${safeSong}_${voiceStem}${kindTag}_hub-`, srcM);
         if (reused) {
           this.log(`[voice-hub] 《${song.stem}》之前用 ${voice.label} 唱过，复用成品：${reused}`);
           const sendPath = await this.compressForSend(s, parent, reused);
