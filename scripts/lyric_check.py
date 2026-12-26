@@ -61,9 +61,39 @@ try:
 except Exception:
     pass
 
-SITE = os.environ.get("WHALELIFE_ASR_SITE") or ""
+def _find_asr_site():
+    """带 faster_whisper 的 site-packages：优先 WHALELIFE_ASR_SITE，没配时自动找 AstrBot 默认安装目录。"""
+    home = os.path.expanduser("~")
+    for p in (
+        os.environ.get("WHALELIFE_ASR_SITE") or "",
+        os.path.join(home, ".astrbot", "data", "site-packages"),
+        os.path.join(home, ".astrbot", "data", "site_packages"),
+        os.path.join(home, "AstrBot", "data", "site-packages"),
+    ):
+        if p and os.path.isdir(os.path.join(p, "faster_whisper")):
+            return p
+    return os.environ.get("WHALELIFE_ASR_SITE") or ""
+
+
+def _model_roots():
+    """本地 Whisper 模型可能放的位置：先看配置/环境变量，再看 HuggingFace 默认缓存。"""
+    roots = []
+    env_root = os.environ.get("WHALELIFE_WHISPER_ROOT") or ""
+    if env_root:
+        roots.append(env_root)
+    home = os.path.expanduser("~")
+    if os.environ.get("HF_HUB_CACHE"):
+        roots.append(os.environ["HF_HUB_CACHE"])
+    if os.environ.get("HF_HOME"):
+        roots.append(os.path.join(os.environ["HF_HOME"], "hub"))
+    roots.append(os.path.join(home, ".cache", "huggingface", "hub"))
+    seen = set()
+    return [r for r in roots if r and not (r in seen or seen.add(r))]
+
+
+SITE = _find_asr_site()
 WHISPER_ROOT = os.environ.get("WHALELIFE_WHISPER_ROOT") or ""
-MODEL_GLOB = os.path.join(WHISPER_ROOT, "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo", "snapshots", "*")
+MODEL_PREFER = "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo"
 SEEDVC_ROOT = os.environ.get("WHALELIFE_SING_ROOT") or (os.path.join(os.path.expanduser("~"), "seed-vc") if os.path.isdir(os.path.join(os.path.expanduser("~"), "seed-vc")) else "")
 SEEDVC_PY = os.environ.get("WHALELIFE_SING_PYTHON") or os.path.join(SEEDVC_ROOT, ".venv", "Scripts", "python.exe")
 
@@ -90,10 +120,17 @@ def find_ffmpeg():
 
 
 def find_model_dir():
-    cands = sorted(glob.glob(os.path.join(MODEL_GLOB, "model.bin")))
-    if not cands:
-        raise RuntimeError("找不到本地 Whisper 模型：%s" % MODEL_GLOB)
-    return os.path.dirname(cands[0])
+    roots = _model_roots()
+    for root in roots:
+        cands = sorted(glob.glob(os.path.join(root, MODEL_PREFER, "snapshots", "*", "model.bin")))
+        if cands:
+            return os.path.dirname(cands[0])
+    for root in roots:
+        for pat in ("models--*faster-whisper*", "models--*whisper*"):
+            cands = sorted(glob.glob(os.path.join(root, pat, "snapshots", "*", "model.bin")))
+            if cands:
+                return os.path.dirname(cands[0])
+    raise RuntimeError("找不到本地 Whisper 模型（找过：%s）" % ("；".join(roots) or "（未配置目录）"))
 
 
 def decode_audio(path, ffmpeg, max_sec=0):

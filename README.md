@@ -54,7 +54,7 @@ WhaleLife 的翻唱子插件，挂在「嗓子 · GSV」（`voice-gsv`）下面�
 | 用途 | 依赖 | 说明 |
 | --- | --- | --- |
 | 翻唱核心 | demucs（人声分离）、Seed-VC（换音色）、ffmpeg、Python | 路径见 `cover.python_path`、`cover.seed_vc_root`、`cover.ffmpeg` |
-| 有没有人声歌词 | faster-whisper（默认 `large-v3-turbo`） | `cover.whisper_root`、`cover.asr_python`；首次检测后会缓存 |
+| 有没有人声歌词 | faster-whisper（默认 `large-v3-turbo`） | `cover.whisper_root`、`cover.asr_python`（`site-packages` 没填会自动找 AstrBot 默认目录）；首次检测后会缓存；检出没歌词会跳过并继续找有歌词的版本 |
 | 和声保留 / 干声预处理 | `audio_separator`（`uv pip install audio-separator onnxruntime`） | 没装时翻唱页对应勾选禁用 |
 | 高潮检测 | librosa（Seed-VC 那个 Python 环境里有） | `scripts/chorus.py` |
 | 上网找歌 | yt-dlp（`cover.ytdlp_python`） | 可选，`cover.auto_download` |

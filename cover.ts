@@ -296,8 +296,13 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     ffmpeg: c.ffmpeg || process.env.WHALELIFE_FFMPEG || "ffmpeg",
     tmpDir: c.tmp_dir || join(OWN_DATA, "tmp"),
     gsvUrl: endpoint.base,
-    whisperRoot: c.whisper_root || process.env.WHALELIFE_WHISPER_ROOT || firstExisting([join(process.env.USERPROFILE || process.env.HOME || "", ".cache", "huggingface", "hub")]),
-    asrSite: c.asr_site || "",
+    whisperRoot: c.whisper_root || process.env.WHALELIFE_WHISPER_ROOT || firstExisting([
+      join(process.env.USERPROFILE || process.env.HOME || "", ".cache", "huggingface", "hub"),
+      ...(process.env.HF_HOME ? [join(process.env.HF_HOME, "hub")] : []),
+      ...(process.env.HF_HUB_CACHE ? [process.env.HF_HUB_CACHE] : []),
+    ]),
+    asrSite: c.asr_site || process.env.WHALELIFE_ASR_SITE
+      || firstExisting([join(process.env.USERPROFILE || process.env.HOME || "", ".astrbot", "data", "site-packages")]),
   };
 }
 
@@ -1501,8 +1506,9 @@ export class CoverService {
     }
   }
 
-  /** 本地优先；本地只有纯音乐/伴奏或没有时，联网找带人声歌词的版本。 */
-  async resolveCoverSong(s: ResolvedCover, parent: any, songQ: string): Promise<{ song: SongRow | null; err: string; note?: string }> {
+  /** 本地优先；本地只有纯音乐/伴奏或没有时，联网找带人声歌词的版本。
+   *  返回的 switched=true 表示原本匹配到的本地文件没歌词、已换用别的版本（此时不复用旧的翻唱成品）。 */
+  async resolveCoverSong(s: ResolvedCover, parent: any, songQ: string): Promise<{ song: SongRow | null; err: string; note?: string; switched?: boolean }> {
     const rows = await scanSongs(s);
     const { song, cands } = findSong(songQ, rows);
     const okLocal = async (c: SongRow): Promise<boolean> => {
@@ -1518,7 +1524,10 @@ export class CoverService {
       for (const c of cands) {
         if (c === song) continue;
         if (await okLocal(c)) {
-          return { song: c, err: "", note: "《" + song.stem + "》没有可唱的人声，改用了曲库里的另一个版本《" + c.stem + "》（" + c.path + "）。" };
+          return {
+            song: c, err: "", switched: true,
+            note: "《" + song.stem + "》没有可唱的人声歌词，继续找了有歌词的版本，改用了曲库里的另一个版本《" + c.stem + "》（" + c.path + "）。",
+          };
         }
       }
     }
@@ -1533,7 +1542,14 @@ export class CoverService {
     let reason = "未开启自动下载";
     if (s.autoDownload) {
       const online = await onlineFetch(s, parent, songQ);
-      if (online.ok) return { song: asSong(online, songQ), err: "" };
+      if (online.ok) {
+        const switched = Boolean(song);
+        const note = switched
+          ? `《${song!.stem}》本地版本没检出人声歌词，继续从网上找了有歌词的版本《${online.title || songQ}》（${online.source || "在线"}）。`
+          : undefined;
+        if (switched) this.log(`[voice-hub] 《${song!.stem}》本地版本没歌词，继续找到有歌词的版本：${online.source || "online"} ${online.path}`);
+        return { song: asSong(online, songQ), err: "", switched, note };
+      }
       reason = online.reason;
     }
     if (cands.length) {
@@ -1593,9 +1609,10 @@ export class CoverService {
       if (!existsSync(s.coverScript)) return `找不到翻唱脚本：${s.coverScript}`;
       await ensureCoverDirs(s);
       if (active.aborted) return cancelled;
-      const { song, err, note } = await this.resolveCoverSong(s, parent, songQ);
+      const { song, err, note, switched } = await this.resolveCoverSong(s, parent, songQ);
       if (active.aborted) return cancelled;
       if (!song) return err;
+      if (note) this.log("[voice-hub] " + note);
       const names = await refNames(s);
       const voice = findCoverVoice(s, names, parent, args?.voice);
       if (!voice) {
@@ -1613,7 +1630,8 @@ export class CoverService {
       const pitchTag = pitch ? (pitch > 0 ? `_升${pitch}` : `_降${Math.abs(pitch)}`) : "";
       const kindTag = `${rangeTag}${remixOnly ? "_重混" : ""}${pitchTag}`;
       // 作品复用：同一首歌 + 同一音色 + 同类型（整首 / 片段 / 高潮 / 重混）之前唱过 → 直接复用输出目录里的成品。
-      if (s.reuseExisting && !remixOnly && !normBool(args?.force, false)) {
+      // 若刚才是因为本地版本没歌词才换到有声版本（switched），旧成品很可能就是拿没歌词的文件唱的，不能复用。
+      if (s.reuseExisting && !remixOnly && !switched && !normBool(args?.force, false)) {
         const reused = await findReusableCover(s, `${safeSong}_${voiceStem}${kindTag}_hub-`);
         if (reused) {
           this.log(`[voice-hub] 《${song.stem}》之前用 ${voice.label} 唱过，复用成品：${reused}`);

@@ -30,7 +30,7 @@ import { renderSettingsHtml } from "./ui.ts";
 import { COVER_GUIDE, COVER_GUIDE_KEY } from "./guide.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.22";
+const VERSION = "0.3.23";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {
@@ -992,7 +992,7 @@ export function apply(ctx: Context): void {
     }
   });
 
-  // 在线找歌设置：body { download_source, auto_download, download_dir }
+  // 在线找歌与文件夹设置：body { download_source, auto_download, download_dir, out_dir, ... }
   ctx.web.api(`${BASE}/api/library/settings`, async (req: any, res: any) => {
     try {
       const body = await readJsonBody(req);
@@ -1006,6 +1006,7 @@ export function apply(ctx: Context): void {
       }
       if ("auto_download" in body) patch.auto_download = normBool(body.auto_download, own.cover.auto_download);
       if (body && "download_dir" in body) patch.download_dir = String(body.download_dir || "").trim();
+      if (body && "out_dir" in body) patch.out_dir = String(body.out_dir || "").trim();
       if ("auto_hq_source" in body) patch.auto_hq_source = normBool(body.auto_hq_source, own.cover.auto_hq_source);
       // 自动清理的上限（曲库页「自动清理」）：成品最多几个、合计多少 MB、干声缓存最多几个
       const numField = (key: string, lo: number, hi: number, label: string) => {
@@ -1021,7 +1022,7 @@ export function apply(ctx: Context): void {
       if (kof !== undefined) patch.keep_out_files = kof;
       if (kom !== undefined) patch.keep_out_mb = kom;
       if (kcd !== undefined) patch.keep_cache_dirs = kcd;
-      if (!Object.keys(patch).length && body?.prune !== true) throw bad("没有要保存的项（download_source / auto_download / auto_hq_source / download_dir / keep_out_files / keep_out_mb / keep_cache_dirs，或 prune）");
+      if (!Object.keys(patch).length && body?.prune !== true) throw bad("没有要保存的项（download_source / auto_download / auto_hq_source / download_dir / out_dir / keep_out_files / keep_out_mb / keep_cache_dirs，或 prune）");
       if (Object.keys(patch).length) {
         own.cover = normalizeCover({ ...own.cover, ...patch }, own.cover);
         await writeOwn(ctx, own);
