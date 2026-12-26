@@ -30,7 +30,7 @@ import { renderSettingsHtml } from "./ui.ts";
 import { COVER_GUIDE, COVER_GUIDE_KEY } from "./guide.ts";
 
 const BASE = "/plugins/voice-gsv/hub";
-const VERSION = "0.3.21";
+const VERSION = "0.3.22";
 const LANGS = new Set(["auto", "zh", "en", "ja", "ko", "yue"]);
 
 type Job = {

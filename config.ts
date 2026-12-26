@@ -40,7 +40,7 @@ export type CoverConfig = {
   song_dirs: string;
   download_dir: string;
   out_dir: string;
-  vocal_offset_db: number;
+  vocal_offset_db: number;     // 人声在原曲「人声/伴奏平衡」基础上的微调（LU：0 = 沿用原曲平衡，正数人声更靠前）
   normalize_lufs: number;      // 成品响度归一到多少 LUFS（0 = 不归一，常用 -14）
   auto_align: boolean;         // 换声后对照原唱自动做时间偏移微调
   f0_condition: boolean;       // 跟随原唱音高（默认开）
@@ -52,8 +52,9 @@ export type CoverConfig = {
   preprocess: boolean;         // 干声预处理：去和声→去混响→降噪（默认关闭）
   breath_remix: boolean;       // 气口回混：把换声后缺失的句间吸气按原主唱轨局部补回（默认关闭）
   fp16: boolean;               // 低精度换声（默认关 = fp32，音质好一点；开了省显存）
-  warmth: boolean;             // 暖化/去尖锐：换声后补一点中低频、压一点高频毛刺（默认开）
+  warmth: boolean;             // 暖化/去尖锐：换声后补回中低频体、压 1kHz 硬感 / 2.8kHz 刺 / 高频毛刺（默认开）
   warmth_strength: number;     // 暖化强度 0~1.5（默认 1.0）
+  reverb_mix: number;          // 人声空间感：混响湿声 RMS / 干声 RMS（0 = 关，默认 0.25 ≈ 湿声 -12 dB）
   reuse_existing: boolean;     // 作品复用：同一首歌 + 同音色 + 同类型之前唱过，直接复用成品（默认开）
   auto_hq_source: boolean;     // 低音质自动复搜：下载到高频缺失的低音质版本时，自动加「修复/高音质/无损」再搜（默认开）
   keep_out_files: number;      // 自动清理：成品目录 out 最多留几个文件
@@ -96,7 +97,7 @@ export const COVER_DEFAULTS: CoverConfig = {
   song_dirs: "",
   download_dir: "",
   out_dir: "",
-  vocal_offset_db: -2.0,
+  vocal_offset_db: 0.0,
   normalize_lufs: 0,
   auto_align: false,
   f0_condition: true,
@@ -110,6 +111,7 @@ export const COVER_DEFAULTS: CoverConfig = {
   fp16: false,
   warmth: true,
   warmth_strength: 1.0,
+  reverb_mix: 0.25,
   reuse_existing: true,
   auto_hq_source: true,
   keep_out_files: 40,
@@ -183,6 +185,7 @@ export function normalizeCover(raw: any, base: CoverConfig = COVER_DEFAULTS): Co
     download_dir: str(r.download_dir, base.download_dir),
     out_dir: str(r.out_dir, base.out_dir),
     vocal_offset_db: num(r.vocal_offset_db, -12, 6, base.vocal_offset_db),
+    reverb_mix: num(r.reverb_mix, 0, 1, base.reverb_mix),
     normalize_lufs: num(r.normalize_lufs, -30, 0, base.normalize_lufs),
     auto_align: normBool(r.auto_align, base.auto_align),
     f0_condition: normBool(r.f0_condition, base.f0_condition),

@@ -181,6 +181,7 @@ export type ResolvedCover = {
   fp16: boolean;
   warmth: boolean;
   warmthStrength: number;
+  reverbMix: number;
   reuseExisting: boolean;
   autoHqSource: boolean;
   autoDownload: boolean;
@@ -287,6 +288,7 @@ export function resolveCover(own: OwnConfig, parentCfg: any): ResolvedCover {
     fp16: c.fp16 === true,
     warmth: c.warmth !== false,
     warmthStrength: typeof c.warmth_strength === "number" ? Math.max(0, Math.min(1.5, c.warmth_strength)) : 1,
+    reverbMix: typeof c.reverb_mix === "number" && Number.isFinite(c.reverb_mix) ? Math.max(0, Math.min(1, c.reverb_mix)) : 0.25,
     reuseExisting: c.reuse_existing !== false,
     autoHqSource: c.auto_hq_source !== false,
     autoDownload: c.auto_download !== false,
@@ -1429,6 +1431,7 @@ export class CoverService {
         fp16: s.fp16,
         warmth: s.warmth,
         warmthStrength: s.warmthStrength,
+        reverbMix: s.reverbMix,
         reuseExisting: s.reuseExisting,
         autoHqSource: s.autoHqSource,
         audioSeparatorOk: audioSeparatorAvailable(s.python),
@@ -1650,6 +1653,7 @@ export class CoverService {
         ...(s.breathRemix ? ["--breath-remix"] : []),
         ...(s.fp16 ? ["--fp16", "true"] : []),
         ...(s.warmth ? ["--warmth", String(s.warmthStrength)] : []),
+        "--reverb-mix", String(s.reverbMix),
       ], {
         env: childEnv(s, parent),
         timeoutMs: s.waitMs,
