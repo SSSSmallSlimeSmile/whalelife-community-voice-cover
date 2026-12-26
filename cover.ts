@@ -1296,6 +1296,8 @@ export type CoverHooks = {
   onOutput?: (path: string) => void;
   onDownloadEnd?: () => void;
   log?: (message: string, extra?: unknown) => void;
+  /** 翻唱收尾（成功/失败/取消）时叫嗓子引擎：若此时引擎离线（闲置自动停过，或被翻唱前让出显存停掉）就把它唤醒。 */
+  wakeEngine?: () => Promise<{ ok?: boolean; reason?: string; already?: boolean } | boolean | void>;
 };
 
 type Ctx = { get?: (name: string, strict?: boolean) => any; config: any; logger?: any };
@@ -1688,6 +1690,24 @@ export class CoverService {
       throw error;
     } finally {
       this.busy = "";
+      // 翻唱前为了给 Seed-VC 让显存会把嗓子引擎停掉（或者它本来就闲置停了）；唱完在后台把它唤醒，不留离线状态。
+      // 不阻塞成品返回；新一轮翻唱马上要开始时由 hub 侧跳过（免得拉了又停）。
+      if (this.hooks.wakeEngine) {
+        const wake = this.hooks.wakeEngine;
+        setTimeout(() => {
+          Promise.resolve(wake())
+            .then((r: any) => {
+              if (r && typeof r === "object" && r.ok === false) {
+                this.log(`[voice-hub] 翻唱结束，嗓子引擎离线且唤醒失败：${r.reason || "未知原因"}`);
+              } else if (r && typeof r === "object" && r.already) {
+                // 引擎本来就在线，不用记
+              } else {
+                this.log("[voice-hub] 翻唱结束，嗓子引擎离线，已唤醒");
+              }
+            })
+            .catch((error: any) => this.log(`[voice-hub] 翻唱结束，唤醒嗓子引擎失败：${String(error?.message ?? error)}`));
+        }, 800).unref?.();
+      }
     }
   }
 
