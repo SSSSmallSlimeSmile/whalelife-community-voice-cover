@@ -1,4 +1,4 @@
-# 嗓子 · GSV 翻唱（voice-gsv/hub）
+# <img src="./kan.png" width="64" height="64" align="middle" alt="勘"> 嗓子 · GSV 翻唱（voice-gsv/hub）
 
 WhaleLife 的翻唱子插件，挂在「嗓子 · GSV」（`voice-gsv`）下面。
 
